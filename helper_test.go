@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -575,6 +576,51 @@ func TestEraseBehavior(t *testing.T) {
 			t.Fatalf("expected omitted password erase to clear keyring, got %+v", rec)
 		}
 	})
+}
+
+func TestSignOut(t *testing.T) {
+	const defaultOrigin = "https://r2ware.dev"
+	const customOrigin = "https://git.example.com:8443"
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		pinned    string
+		deleted   string
+		wantError string
+	}{
+		{name: "default origin", deleted: defaultOrigin},
+		{name: "configured origin", pinned: "https://GIT.EXAMPLE.COM:8443/", deleted: customOrigin},
+		{name: "explicit origin", args: []string{customOrigin}, pinned: defaultOrigin, deleted: customOrigin},
+		{name: "invalid origin", args: []string{defaultOrigin + "/git"}, wantError: "invalid Git origin"},
+		{name: "extra argument", args: []string{defaultOrigin, customOrigin}, wantError: "usage:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newMemoryStore()
+			store.records[defaultOrigin] = &Record{}
+			store.records[customOrigin] = &Record{}
+			var stderr bytes.Buffer
+			helper := &Helper{
+				Store:  store,
+				Getenv: envMap(map[string]string{"R2WARE_GIT_ORIGIN": tc.pinned}),
+				Stdin:  iotest.ErrReader(errors.New("sign-out must not read stdin")),
+				Stderr: &stderr,
+			}
+			code := helper.run(append([]string{"sign-out"}, tc.args...))
+			if tc.wantError == "" {
+				if code != 0 {
+					t.Fatalf("sign-out exited %d: %s", code, &stderr)
+				}
+			} else if code != 1 || !strings.Contains(stderr.String(), tc.wantError) {
+				t.Fatalf("sign-out exited %d with %q, want exit 1 and %q", code, &stderr, tc.wantError)
+			}
+			for _, origin := range []string{defaultOrigin, customOrigin} {
+				_, present := store.records[origin]
+				if present != (origin != tc.deleted) {
+					t.Errorf("session for %s present = %t after sign-out", origin, present)
+				}
+			}
+		})
+	}
 }
 
 func TestOriginHostUsernameFilteringAndRejections(t *testing.T) {

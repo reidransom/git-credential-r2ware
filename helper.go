@@ -59,10 +59,22 @@ type Helper struct {
 }
 
 func (h *Helper) run(args []string) int {
-	if len(args) != 1 || (args[0] != "get" && args[0] != "store" && args[0] != "erase") {
+	if len(args) == 0 {
 		return 0
 	}
-	if err := h.handle(args[0]); err != nil {
+	var err error
+	switch args[0] {
+	case "sign-out":
+		err = h.signOut(args[1:])
+	case "get", "store", "erase":
+		if len(args) != 1 {
+			return 0
+		}
+		err = h.handle(args[0])
+	default:
+		return 0
+	}
+	if err != nil {
 		var credErr *CredentialError
 		if errors.As(err, &credErr) {
 			fmt.Fprintf(h.stderr(), "r2ware: %s\n", credErr.Message)
@@ -72,6 +84,26 @@ func (h *Helper) run(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func (h *Helper) signOut(args []string) error {
+	var rawOrigin string
+	switch len(args) {
+	case 0:
+		rawOrigin = h.getenv("R2WARE_GIT_ORIGIN")
+		if rawOrigin == "" {
+			rawOrigin = "https://r2ware.dev"
+		}
+	case 1:
+		rawOrigin = args[0]
+	default:
+		return &CredentialError{Message: "usage: git-credential-r2ware sign-out [origin]"}
+	}
+	origin, err := parseOrigin(rawOrigin, true)
+	if err != nil {
+		return err
+	}
+	return h.Store.Delete(origin.url)
 }
 
 func (h *Helper) handle(action string) error {

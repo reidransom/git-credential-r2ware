@@ -4,21 +4,18 @@ Git credential helper for r2ware Git gateways (`/auth/git/*` device flow + OS ke
 
 Supports macOS Keychain on Apple silicon and Intel Macs.
 
-## Build
-
-```sh
-mise run test
-mise run build
-```
-
 ## Install & Configure (macOS)
 
-Place `git-credential-r2ware` on your `PATH` (for example `~/.local/bin/git-credential-r2ware`, `chmod 755`), then configure Git for your origin:
+Install the latest prebuilt release with mise (Apple silicon or Intel):
 
 ```sh
-git config --global --unset-all credential.https://r2ware.dev.helper 2>/dev/null || true
-git config --global --add credential.https://r2ware.dev.helper ""
-git config --global --add credential.https://r2ware.dev.helper r2ware
+mise use -g github:reidransom/git-credential-r2ware
+```
+
+With mise active in your shell, configure Git:
+
+```sh
+git config --global credential.https://r2ware.dev.helper r2ware
 ```
 
 Clone a repository to trigger one-time browser device approval:
@@ -30,5 +27,13 @@ git clone https://r2ware.dev/git/<site-slug>.git
 Sign out locally (remove cached session from Keychain):
 
 ```sh
-printf 'protocol=https\nhost=r2ware.dev\n\n' | git-credential-r2ware erase
+git-credential-r2ware sign-out
 ```
+
+## Build
+
+```sh
+mise run test
+mise run build
+```
+
