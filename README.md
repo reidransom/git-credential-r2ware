@@ -7,8 +7,8 @@ Supports macOS Keychain on Apple silicon and Intel Macs.
 ## Build
 
 ```sh
-just test
-just build
+mise run test
+mise run build
 ```
 
 ## Install & Configure (macOS)
