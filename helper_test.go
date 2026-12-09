@@ -1,0 +1,921 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type memoryStore struct {
+	mu          sync.Mutex
+	records     map[string]*Record
+	lookupErr   error
+	saveErr     error
+	deleteErr   error
+	lookupCalls int
+	saveCalls   int
+	deleteCalls int
+}
+
+func newMemoryStore() *memoryStore {
+	return &memoryStore{records: make(map[string]*Record)}
+}
+
+func (s *memoryStore) Lookup(origin string) (*Record, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lookupCalls++
+	if s.lookupErr != nil {
+		return nil, s.lookupErr
+	}
+	rec, ok := s.records[origin]
+	if !ok {
+		return nil, nil
+	}
+	copyRec := *rec
+	return &copyRec, nil
+}
+
+func (s *memoryStore) Save(origin string, rec *Record) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saveCalls++
+	if s.saveErr != nil {
+		return s.saveErr
+	}
+	copyRec := *rec
+	s.records[origin] = &copyRec
+	return nil
+}
+
+func (s *memoryStore) Delete(origin string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deleteCalls++
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	delete(s.records, origin)
+	return nil
+}
+
+type mockBrowser struct {
+	opened []string
+	err    error
+}
+
+func (b *mockBrowser) Open(rawURL string) error {
+	b.opened = append(b.opened, rawURL)
+	return b.err
+}
+
+func envMap(m map[string]string) func(string) string {
+	return func(k string) string {
+		return m[k]
+	}
+}
+
+func serverProtocolHost(t *testing.T, rawURL string) (string, string) {
+	t.Helper()
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatalf("parse server URL: %v", err)
+	}
+	return u.Scheme, u.Host
+}
+
+func TestGetDeviceFlowSuccess(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	var tokenPolls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/git/device":
+			if r.Method != http.MethodPost {
+				t.Errorf("expected POST, got %s", r.Method)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "gitd_device123",
+				"user_code":        "ABCD-EFGH",
+				"verification_uri": "https://example.invalid/auth/git/approve",
+				"expires_in":       600,
+			})
+		case "/auth/git/token":
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode token body: %v", err)
+			}
+			if body["device_code"] != "gitd_device123" {
+				t.Errorf("unexpected device_code %q", body["device_code"])
+			}
+			n := tokenPolls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n < 3 {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]string{"status": "pending"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"session_id":    "sess_abc123",
+				"refresh_token": "gitr_refresh123",
+				"access_token":  "gitat_access123",
+				"expires_at":    now.Add(5 * time.Minute).Unix(),
+			})
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	proto, host := serverProtocolHost(t, srv.URL)
+	store := newMemoryStore()
+	browser := &mockBrowser{}
+	var stdout, stderr bytes.Buffer
+
+	helper := &Helper{
+		Store:         store,
+		Browser:       browser,
+		Getenv:        envMap(map[string]string{}),
+		Now:           func() time.Time { return now },
+		Sleep:         func(time.Duration) {},
+		PollInterval:  time.Millisecond,
+		DeviceTimeout: 10 * time.Second,
+		Stdin:         strings.NewReader(fmt.Sprintf("protocol=%s\nhost=%s\n\n", proto, host)),
+		Stdout:        &stdout,
+		Stderr:        &stderr,
+	}
+
+	code := helper.run([]string{"get"})
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d; stderr=%q", code, stderr.String())
+	}
+	if tokenPolls.Load() != 3 {
+		t.Fatalf("expected 3 token polls, got %d", tokenPolls.Load())
+	}
+
+	wantApprovalURL := srv.URL + "/auth/git/approve#ABCD-EFGH"
+	if len(browser.opened) != 1 || browser.opened[0] != wantApprovalURL {
+		t.Fatalf("browser opened %v, want [%q]", browser.opened, wantApprovalURL)
+	}
+	if !strings.Contains(stderr.String(), "Approve this Git sign-in in your browser using code: ABCD-EFGH") {
+		t.Fatalf("stderr missing approval prompt: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), wantApprovalURL) {
+		t.Fatalf("stderr missing approval URL: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "gitd_device123") || strings.Contains(stderr.String(), "gitr_refresh123") || strings.Contains(stderr.String(), "gitat_access123") {
+		t.Fatalf("stderr leaked secret token: %q", stderr.String())
+	}
+
+	wantStdout := fmt.Sprintf("username=r2ware\npassword=gitat_access123\npassword_expiry_utc=%d\n", now.Add(5*time.Minute).Unix())
+	if stdout.String() != wantStdout {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), wantStdout)
+	}
+
+	saved, err := store.Lookup(srv.URL)
+	if err != nil || saved == nil {
+		t.Fatalf("expected stored record for %s, got rec=%v err=%v", srv.URL, saved, err)
+	}
+	if saved.SessionID != "sess_abc123" || saved.RefreshToken != "gitr_refresh123" || saved.AccessToken != "gitat_access123" {
+		t.Fatalf("unexpected saved record: %+v", saved)
+	}
+}
+
+func TestGetDeviceFlowNoBrowserEnv(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/auth/git/device":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code": "gitd_headless",
+				"user_code":   "WXYZ-2345",
+			})
+		case "/auth/git/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"session_id":    "sess_nb",
+				"refresh_token": "gitr_nb",
+				"access_token":  "gitat_nb",
+				"expires_at":    now.Add(5 * time.Minute).Unix(),
+			})
+		}
+	}))
+	defer srv.Close()
+
+	proto, host := serverProtocolHost(t, srv.URL)
+	store := newMemoryStore()
+	browser := &mockBrowser{err: errors.New("browser should not be called")}
+	var stdout, stderr bytes.Buffer
+
+	helper := &Helper{
+		Store:   store,
+		Browser: browser,
+		Getenv:  envMap(map[string]string{"R2WARE_GIT_NO_BROWSER": "1"}),
+		Now:     func() time.Time { return now },
+		Sleep:   func(time.Duration) {},
+		Stdin:   strings.NewReader(fmt.Sprintf("protocol=%s\nhost=%s\n", proto, host)),
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+	}
+
+	if code := helper.run([]string{"get"}); code != 0 {
+		t.Fatalf("expected exit 0, got %d; stderr=%q", code, stderr.String())
+	}
+	if len(browser.opened) != 0 {
+		t.Fatalf("expected browser not to open when R2WARE_GIT_NO_BROWSER=1, got %v", browser.opened)
+	}
+	if !strings.Contains(stderr.String(), "WXYZ-2345") {
+		t.Fatalf("expected user_code on stderr, got %q", stderr.String())
+	}
+}
+
+func TestGetDeviceFlowTimeout(t *testing.T) {
+	current := time.Unix(1_800_000_000, 0)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/auth/git/device":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code": "gitd_timeout",
+				"user_code":   "TIME-OUT1",
+			})
+		case "/auth/git/token":
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "pending"})
+		}
+	}))
+	defer srv.Close()
+
+	proto, host := serverProtocolHost(t, srv.URL)
+	store := newMemoryStore()
+	var stdout, stderr bytes.Buffer
+
+	helper := &Helper{
+		Store:         store,
+		Browser:       &mockBrowser{},
+		Getenv:        envMap(map[string]string{"R2WARE_GIT_NO_BROWSER": "1"}),
+		Now:           func() time.Time { return current },
+		Sleep:         func(d time.Duration) { current = current.Add(d) },
+		PollInterval:  time.Second,
+		DeviceTimeout: 2 * time.Second,
+		Stdin:         strings.NewReader(fmt.Sprintf("protocol=%s\nhost=%s\n", proto, host)),
+		Stdout:        &stdout,
+		Stderr:        &stderr,
+	}
+
+	if code := helper.run([]string{"get"}); code != 1 {
+		t.Fatalf("expected exit 1 on timeout, got %d", code)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("expected empty stdout on failure, got %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "r2ware: Git sign-in timed out") {
+		t.Fatalf("unexpected stderr: %q", stderr.String())
+	}
+}
+
+func TestGetReturnsCachedUnexpiredTokenWithoutNetwork(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	var networkHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		networkHits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	proto, host := serverProtocolHost(t, srv.URL)
+	store := newMemoryStore()
+	exp := now.Add(2 * time.Minute).Unix()
+	_ = store.Save(srv.URL, &Record{
+		SessionID:    "sess_cached",
+		RefreshToken: "gitr_cached",
+		AccessToken:  "gitat_cached",
+		ExpiresAt:    exp,
+	})
+	store.saveCalls = 0
+
+	var stdout, stderr bytes.Buffer
+	helper := &Helper{
+		Store:   store,
+		Browser: &mockBrowser{},
+		Getenv:  envMap(map[string]string{}),
+		Now:     func() time.Time { return now },
+		Stdin:   strings.NewReader(fmt.Sprintf("protocol=%s\nhost=%s\nusername=r2ware\n", proto, host)),
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+	}
+
+	if code := helper.run([]string{"get"}); code != 0 {
+		t.Fatalf("expected exit 0, got %d; stderr=%q", code, stderr.String())
+	}
+	if networkHits.Load() != 0 {
+		t.Fatalf("expected zero network requests for cached token, got %d", networkHits.Load())
+	}
+	if store.saveCalls != 0 {
+		t.Fatalf("expected zero store Save calls for cached token, got %d", store.saveCalls)
+	}
+	wantStdout := fmt.Sprintf("username=r2ware\npassword=gitat_cached\npassword_expiry_utc=%d\n", exp)
+	if stdout.String() != wantStdout {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), wantStdout)
+	}
+}
+
+func TestGetRefreshesExpiredAccessToken(t *testing.T) {
+	now := time.Unix(1_800_000_500, 0)
+	newExp := now.Add(5 * time.Minute).Unix()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/auth/git/refresh" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode refresh body: %v", err)
+		}
+		if body["refresh_token"] != "gitr_keepme" {
+			t.Fatalf("unexpected refresh_token %q", body["refresh_token"])
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "gitat_fresh",
+			"expires_at":   newExp,
+		})
+	}))
+	defer srv.Close()
+
+	proto, host := serverProtocolHost(t, srv.URL)
+	store := newMemoryStore()
+	_ = store.Save(srv.URL, &Record{
+		SessionID:    "sess_keepme",
+		RefreshToken: "gitr_keepme",
+		AccessToken:  "gitat_stale",
+		ExpiresAt:    now.Add(-1 * time.Second).Unix(),
+	})
+
+	var stdout, stderr bytes.Buffer
+	helper := &Helper{
+		Store:   store,
+		Browser: &mockBrowser{},
+		Getenv:  envMap(map[string]string{}),
+		Now:     func() time.Time { return now },
+		Stdin:   strings.NewReader(fmt.Sprintf("protocol=%s\nhost=%s\n", proto, host)),
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+	}
+
+	if code := helper.run([]string{"get"}); code != 0 {
+		t.Fatalf("expected exit 0, got %d; stderr=%q", code, stderr.String())
+	}
+	wantStdout := fmt.Sprintf("username=r2ware\npassword=gitat_fresh\npassword_expiry_utc=%d\n", newExp)
+	if stdout.String() != wantStdout {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), wantStdout)
+	}
+	updated, _ := store.Lookup(srv.URL)
+	if updated == nil || updated.AccessToken != "gitat_fresh" || updated.ExpiresAt != newExp {
+		t.Fatalf("expected updated record in store, got %+v", updated)
+	}
+	if updated.SessionID != "sess_keepme" || updated.RefreshToken != "gitr_keepme" {
+		t.Fatalf("refresh must preserve session_id and refresh_token, got %+v", updated)
+	}
+}
+
+func TestGetRevokedRefreshClearsKeyringWithoutLeakingSecrets(t *testing.T) {
+	now := time.Unix(1_800_000_500, 0)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"invalid_refresh_token","debug":"SUPER_SECRET_BODY_LEAK"}`))
+	}))
+	defer srv.Close()
+
+	proto, host := serverProtocolHost(t, srv.URL)
+	store := newMemoryStore()
+	_ = store.Save(srv.URL, &Record{
+		SessionID:    "sess_revoked",
+		RefreshToken: "gitr_SECRET_REFRESH",
+		AccessToken:  "gitat_SECRET_ACCESS",
+		ExpiresAt:    now.Add(-10 * time.Second).Unix(),
+	})
+
+	var stdout, stderr bytes.Buffer
+	helper := &Helper{
+		Store:   store,
+		Browser: &mockBrowser{},
+		Getenv:  envMap(map[string]string{}),
+		Now:     func() time.Time { return now },
+		Stdin:   strings.NewReader(fmt.Sprintf("protocol=%s\nhost=%s\n", proto, host)),
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+	}
+
+	if code := helper.run([]string{"get"}); code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("expected empty stdout, got %q", stdout.String())
+	}
+	if stderr.String() != "r2ware: session is no longer valid; retry to sign in\n" {
+		t.Fatalf("unexpected stderr: %q", stderr.String())
+	}
+	for _, secret := range []string{"SUPER_SECRET_BODY_LEAK", "gitr_SECRET_REFRESH", "gitat_SECRET_ACCESS", "sess_revoked"} {
+		if strings.Contains(stderr.String(), secret) {
+			t.Fatalf("stderr leaked %q: %q", secret, stderr.String())
+		}
+	}
+	if rec, _ := store.Lookup(srv.URL); rec != nil {
+		t.Fatalf("expected keyring cleared on 401 refresh, got %+v", rec)
+	}
+}
+
+func TestStoreIsNoOpAndPreservesRefreshToken(t *testing.T) {
+	origin := "https://r2ware.dev"
+	store := newMemoryStore()
+	orig := &Record{
+		SessionID:    "sess_keep",
+		RefreshToken: "gitr_keep",
+		AccessToken:  "gitat_keep",
+		ExpiresAt:    1_800_000_500,
+	}
+	_ = store.Save(origin, orig)
+	store.saveCalls = 0
+	store.lookupCalls = 0
+	store.deleteCalls = 0
+
+	var stdout, stderr bytes.Buffer
+	helper := &Helper{
+		Store:   store,
+		Browser: &mockBrowser{},
+		Getenv:  envMap(map[string]string{}),
+		Stdin:   strings.NewReader("protocol=https\nhost=r2ware.dev\nusername=r2ware\npassword=gitk_headless_key\n"),
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+	}
+
+	if code := helper.run([]string{"store"}); code != 0 {
+		t.Fatalf("expected exit 0, got %d; stderr=%q", code, stderr.String())
+	}
+	if store.saveCalls != 0 || store.lookupCalls != 0 || store.deleteCalls != 0 {
+		t.Fatalf("store must be a no-op, got save=%d lookup=%d delete=%d", store.saveCalls, store.lookupCalls, store.deleteCalls)
+	}
+	got, _ := store.Lookup(origin)
+	if got == nil || *got != *orig {
+		t.Fatalf("stored session was modified: got %+v, want %+v", got, orig)
+	}
+}
+
+func TestEraseBehavior(t *testing.T) {
+	now := time.Unix(1_800_000_500, 0)
+	origin := "https://r2ware.dev"
+
+	t.Run("ignores mismatched password", func(t *testing.T) {
+		store := newMemoryStore()
+		_ = store.Save(origin, &Record{
+			SessionID:    "sess_1",
+			RefreshToken: "gitr_1",
+			AccessToken:  "gitat_active",
+			ExpiresAt:    now.Add(5 * time.Minute).Unix(),
+		})
+		helper := &Helper{
+			Store:  store,
+			Getenv: envMap(map[string]string{}),
+			Now:    func() time.Time { return now },
+			Stdin:  strings.NewReader("protocol=https\nhost=r2ware.dev\nusername=r2ware\npassword=gitk_other\n"),
+			Stdout: &bytes.Buffer{},
+			Stderr: &bytes.Buffer{},
+		}
+		if code := helper.run([]string{"erase"}); code != 0 {
+			t.Fatalf("expected exit 0, got %d", code)
+		}
+		if rec, _ := store.Lookup(origin); rec == nil {
+			t.Fatalf("expected stored session to remain intact on mismatched password")
+		}
+	})
+
+	t.Run("preserves refresh token when matched access token is already expired", func(t *testing.T) {
+		store := newMemoryStore()
+		_ = store.Save(origin, &Record{
+			SessionID:    "sess_2",
+			RefreshToken: "gitr_2",
+			AccessToken:  "gitat_expired",
+			ExpiresAt:    now.Add(-1 * time.Second).Unix(),
+		})
+		helper := &Helper{
+			Store:  store,
+			Getenv: envMap(map[string]string{}),
+			Now:    func() time.Time { return now },
+			Stdin:  strings.NewReader("protocol=https\nhost=r2ware.dev\nusername=r2ware\npassword=gitat_expired\n"),
+			Stdout: &bytes.Buffer{},
+			Stderr: &bytes.Buffer{},
+		}
+		if code := helper.run([]string{"erase"}); code != 0 {
+			t.Fatalf("expected exit 0, got %d", code)
+		}
+		if rec, _ := store.Lookup(origin); rec == nil {
+			t.Fatalf("expected expired access token erase to preserve refresh token")
+		}
+	})
+
+	t.Run("deletes session when active access token is rejected", func(t *testing.T) {
+		store := newMemoryStore()
+		_ = store.Save(origin, &Record{
+			SessionID:    "sess_3",
+			RefreshToken: "gitr_3",
+			AccessToken:  "gitat_active",
+			ExpiresAt:    now.Add(5 * time.Minute).Unix(),
+		})
+		helper := &Helper{
+			Store:  store,
+			Getenv: envMap(map[string]string{}),
+			Now:    func() time.Time { return now },
+			Stdin:  strings.NewReader("protocol=https\nhost=r2ware.dev\nusername=r2ware\npassword=gitat_active\n"),
+			Stdout: &bytes.Buffer{},
+			Stderr: &bytes.Buffer{},
+		}
+		if code := helper.run([]string{"erase"}); code != 0 {
+			t.Fatalf("expected exit 0, got %d", code)
+		}
+		if rec, _ := store.Lookup(origin); rec != nil {
+			t.Fatalf("expected active rejected token to clear keyring, got %+v", rec)
+		}
+	})
+
+	t.Run("deletes session when password is omitted", func(t *testing.T) {
+		store := newMemoryStore()
+		_ = store.Save(origin, &Record{
+			SessionID:    "sess_4",
+			RefreshToken: "gitr_4",
+			AccessToken:  "gitat_any",
+			ExpiresAt:    now.Add(-60 * time.Second).Unix(),
+		})
+		helper := &Helper{
+			Store:  store,
+			Getenv: envMap(map[string]string{}),
+			Now:    func() time.Time { return now },
+			Stdin:  strings.NewReader("protocol=https\nhost=r2ware.dev\n"),
+			Stdout: &bytes.Buffer{},
+			Stderr: &bytes.Buffer{},
+		}
+		if code := helper.run([]string{"erase"}); code != 0 {
+			t.Fatalf("expected exit 0, got %d", code)
+		}
+		if rec, _ := store.Lookup(origin); rec != nil {
+			t.Fatalf("expected omitted password erase to clear keyring, got %+v", rec)
+		}
+	})
+}
+
+func TestOriginHostUsernameFilteringAndRejections(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	exp := now.Add(5 * time.Minute).Unix()
+
+	t.Run("ignores non-r2ware username", func(t *testing.T) {
+		store := newMemoryStore()
+		var stdout, stderr bytes.Buffer
+		helper := &Helper{
+			Store:  store,
+			Getenv: envMap(map[string]string{}),
+			Stdin:  strings.NewReader("protocol=https\nhost=r2ware.dev\nusername=someoneelse\n"),
+			Stdout: &stdout,
+			Stderr: &stderr,
+		}
+		if code := helper.run([]string{"get"}); code != 0 {
+			t.Fatalf("expected exit 0, got %d; stderr=%q", code, stderr.String())
+		}
+		if stdout.Len() != 0 || store.lookupCalls != 0 {
+			t.Fatalf("expected silent ignore, stdout=%q lookupCalls=%d", stdout.String(), store.lookupCalls)
+		}
+	})
+
+	t.Run("pinned origin filters host and protocol", func(t *testing.T) {
+		store := newMemoryStore()
+		_ = store.Save("https://r2ware.dev", &Record{
+			SessionID:    "sess_pin",
+			RefreshToken: "gitr_pin",
+			AccessToken:  "gitat_pin",
+			ExpiresAt:    exp,
+		})
+
+		// Non-matching host is silently ignored.
+		var stdout, stderr bytes.Buffer
+		helper := &Helper{
+			Store:  store,
+			Getenv: envMap(map[string]string{"R2WARE_GIT_ORIGIN": "https://r2ware.dev/"}),
+			Now:    func() time.Time { return now },
+			Stdin:  strings.NewReader("protocol=https\nhost=other.example.com\n"),
+			Stdout: &stdout,
+			Stderr: &stderr,
+		}
+		if code := helper.run([]string{"get"}); code != 0 || stdout.Len() != 0 {
+			t.Fatalf("expected silent ignore for non-matching host, code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+
+		// Case-insensitive host match succeeds.
+		stdout.Reset()
+		stderr.Reset()
+		helper.Stdin = strings.NewReader("protocol=https\nhost=R2WARE.DEV\n")
+		if code := helper.run([]string{"get"}); code != 0 {
+			t.Fatalf("expected exit 0 for matching pinned origin, got %d; stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "password=gitat_pin\n") {
+			t.Fatalf("unexpected stdout: %q", stdout.String())
+		}
+	})
+
+	invalidCases := []struct {
+		name  string
+		env   map[string]string
+		stdin string
+	}{
+		{
+			name:  "non-HTTPS non-loopback from Git stdin",
+			env:   map[string]string{},
+			stdin: "protocol=http\nhost=r2ware.dev\n",
+		},
+		{
+			name:  "non-HTTPS non-loopback pinned origin",
+			env:   map[string]string{"R2WARE_GIT_ORIGIN": "http://r2ware.dev"},
+			stdin: "protocol=http\nhost=r2ware.dev\n",
+		},
+		{
+			name:  "pinned origin with path",
+			env:   map[string]string{"R2WARE_GIT_ORIGIN": "https://r2ware.dev/git"},
+			stdin: "protocol=https\nhost=r2ware.dev\n",
+		},
+		{
+			name:  "pinned origin with credentials",
+			env:   map[string]string{"R2WARE_GIT_ORIGIN": "https://user:pass@r2ware.dev"},
+			stdin: "protocol=https\nhost=r2ware.dev\n",
+		},
+		{
+			name:  "pinned origin with query",
+			env:   map[string]string{"R2WARE_GIT_ORIGIN": "https://r2ware.dev?foo=bar"},
+			stdin: "protocol=https\nhost=r2ware.dev\n",
+		},
+		{
+			name:  "pinned origin with fragment",
+			env:   map[string]string{"R2WARE_GIT_ORIGIN": "https://r2ware.dev#frag"},
+			stdin: "protocol=https\nhost=r2ware.dev\n",
+		},
+		{
+			name:  "host with path",
+			env:   map[string]string{},
+			stdin: "protocol=https\nhost=r2ware.dev/repo\n",
+		},
+		{
+			name:  "host with userinfo",
+			env:   map[string]string{},
+			stdin: "protocol=https\nhost=evil@r2ware.dev\n",
+		},
+		{
+			name:  "port zero",
+			env:   map[string]string{},
+			stdin: "protocol=http\nhost=127.0.0.1:0\n",
+		},
+		{
+			name:  "stdin NUL byte",
+			env:   map[string]string{},
+			stdin: "protocol=https\nhost=r2ware.dev\x00\n",
+		},
+		{
+			name:  "duplicate host key",
+			env:   map[string]string{},
+			stdin: "protocol=https\nhost=r2ware.dev\nhost=evil.dev\n",
+		},
+		{
+			name:  "malformed stdin line",
+			env:   map[string]string{},
+			stdin: "protocol=https\nnot-a-key-value-line\n",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newMemoryStore()
+			var stdout, stderr bytes.Buffer
+			helper := &Helper{
+				Store:  store,
+				Getenv: envMap(tc.env),
+				Stdin:  strings.NewReader(tc.stdin),
+				Stdout: &stdout,
+				Stderr: &stderr,
+			}
+			if code := helper.run([]string{"get"}); code != 1 {
+				t.Fatalf("expected exit 1, got %d; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("expected empty stdout on error, got %q", stdout.String())
+			}
+			if !strings.HasPrefix(stderr.String(), "r2ware: ") {
+				t.Fatalf("expected safe r2ware-prefixed stderr, got %q", stderr.String())
+			}
+			if store.lookupCalls != 0 {
+				t.Fatalf("expected keyring not to be accessed on rejected input")
+			}
+		})
+	}
+
+	t.Run("accepts loopback http origins and repeated array attributes", func(t *testing.T) {
+		for _, host := range []string{"localhost:5000", "127.0.0.1:5000", "[::1]:5000"} {
+			origin := "http://" + host
+			store := newMemoryStore()
+			_ = store.Save(origin, &Record{
+				SessionID:    "sess_lo",
+				RefreshToken: "gitr_lo",
+				AccessToken:  "gitat_lo",
+				ExpiresAt:    exp,
+			})
+			var stdout, stderr bytes.Buffer
+			helper := &Helper{
+				Store:  store,
+				Getenv: envMap(map[string]string{}),
+				Now:    func() time.Time { return now },
+				Stdin: strings.NewReader(fmt.Sprintf(
+					"capability[]=authtype\ncapability[]=state\nprotocol=http\nhost=%s\n\n",
+					host,
+				)),
+				Stdout: &stdout,
+				Stderr: &stderr,
+			}
+			if code := helper.run([]string{"get"}); code != 0 {
+				t.Fatalf("host=%s: expected exit 0, got %d; stderr=%q", host, code, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), "password=gitat_lo\n") {
+				t.Fatalf("host=%s: unexpected stdout %q", host, stdout.String())
+			}
+		}
+	})
+}
+
+func TestUnknownOperationSilentlyExitsZero(t *testing.T) {
+	store := newMemoryStore()
+	for _, args := range [][]string{nil, {"capability"}, {"get", "extra"}} {
+		var stdout, stderr bytes.Buffer
+		helper := &Helper{
+			Store:  store,
+			Stdin:  strings.NewReader("invalid\x00input"),
+			Stdout: &stdout,
+			Stderr: &stderr,
+		}
+		if code := helper.run(args); code != 0 {
+			t.Fatalf("args=%v: expected exit 0, got %d", args, code)
+		}
+		if stdout.Len() != 0 || stderr.Len() != 0 {
+			t.Fatalf("args=%v: expected empty output, stdout=%q stderr=%q", args, stdout.String(), stderr.String())
+		}
+	}
+}
+
+func TestHTTPClientDoesNotFollowRedirectsAndScrubsErrors(t *testing.T) {
+	now := time.Unix(1_800_000_500, 0)
+	var redirectHits atomic.Int32
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectTarget.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", redirectTarget.URL+"/steal?secret=DO_NOT_LEAK")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+		_, _ = w.Write([]byte("REDIRECT_BODY_SECRET_TOKEN"))
+	}))
+	defer srv.Close()
+
+	proto, host := serverProtocolHost(t, srv.URL)
+	store := newMemoryStore()
+	_ = store.Save(srv.URL, &Record{
+		SessionID:    "sess_redir",
+		RefreshToken: "gitr_SECRET_REDIR",
+		AccessToken:  "gitat_old",
+		ExpiresAt:    now.Add(-5 * time.Second).Unix(),
+	})
+
+	var stdout, stderr bytes.Buffer
+	helper := &Helper{
+		Store:   store,
+		Browser: &mockBrowser{},
+		Getenv:  envMap(map[string]string{}),
+		Now:     func() time.Time { return now },
+		Stdin:   strings.NewReader(fmt.Sprintf("protocol=%s\nhost=%s\n", proto, host)),
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+	}
+
+	if code := helper.run([]string{"get"}); code != 1 {
+		t.Fatalf("expected exit 1 on 307 redirect, got %d", code)
+	}
+	if redirectHits.Load() != 0 {
+		t.Fatalf("HTTP client followed redirect (%d hits)", redirectHits.Load())
+	}
+	for _, leak := range []string{"DO_NOT_LEAK", "REDIRECT_BODY_SECRET_TOKEN", "gitr_SECRET_REDIR"} {
+		if strings.Contains(stderr.String(), leak) {
+			t.Fatalf("stderr leaked %q: %q", leak, stderr.String())
+		}
+	}
+}
+
+func TestUnexpectedStoreErrorIsScrubbed(t *testing.T) {
+	store := newMemoryStore()
+	store.lookupErr = errors.New("raw error containing gitr_SUPER_SECRET_TOKEN")
+
+	var stdout, stderr bytes.Buffer
+	helper := &Helper{
+		Store:  store,
+		Getenv: envMap(map[string]string{}),
+		Stdin:  strings.NewReader("protocol=https\nhost=r2ware.dev\n"),
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}
+
+	if code := helper.run([]string{"get"}); code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if stderr.String() != "r2ware: unable to complete Git credential request\n" {
+		t.Fatalf("unexpected stderr: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "gitr_SUPER_SECRET_TOKEN") {
+		t.Fatalf("stderr leaked raw error: %q", stderr.String())
+	}
+}
+
+func TestCustomCAFileSupportsLocalTLS(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	newExp := now.Add(5 * time.Minute).Unix()
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/auth/git/refresh" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "gitat_tls_ok",
+			"expires_at":   newExp,
+		})
+	}))
+	defer srv.Close()
+
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	certPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: srv.Certificate().Raw,
+	})
+	if err := os.WriteFile(caPath, certPEM, 0o600); err != nil {
+		t.Fatalf("write CA pem: %v", err)
+	}
+
+	proto, host := serverProtocolHost(t, srv.URL)
+	store := newMemoryStore()
+	_ = store.Save(srv.URL, &Record{
+		SessionID:    "sess_tls",
+		RefreshToken: "gitr_tls",
+		AccessToken:  "gitat_old",
+		ExpiresAt:    now.Add(-5 * time.Second).Unix(),
+	})
+
+	var stdout, stderr bytes.Buffer
+	helper := &Helper{
+		Store:   store,
+		Browser: &mockBrowser{},
+		Getenv:  envMap(map[string]string{"R2WARE_GIT_CA_FILE": caPath}),
+		Now:     func() time.Time { return now },
+		Stdin:   strings.NewReader(fmt.Sprintf("protocol=%s\nhost=%s\n", proto, host)),
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+	}
+
+	if code := helper.run([]string{"get"}); code != 0 {
+		t.Fatalf("expected exit 0 with R2WARE_GIT_CA_FILE, got %d; stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "password=gitat_tls_ok\n") {
+		t.Fatalf("unexpected stdout: %q", stdout.String())
+	}
+}
+
+func TestParseRecordJSONValidation(t *testing.T) {
+	badPayloads := []string{
+		`{}`,
+		`{"session_id":"s","refresh_token":"r","access_token":"a","expires_at":"1800000000"}`,
+		`{"session_id":"s","refresh_token":"r","access_token":"a\ninjected=1","expires_at":1800000000}`,
+		`{"session_id":"s","refresh_token":"r","access_token":"a","expires_at":0}`,
+		`{"session_id":"s","refresh_token":"r","access_token":"a","expires_at":-5}`,
+	}
+	for _, raw := range badPayloads {
+		if _, err := parseRecordJSON([]byte(raw)); err == nil {
+			t.Fatalf("expected parseRecordJSON to reject %s", raw)
+		}
+	}
+}
