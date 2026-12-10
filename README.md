@@ -19,8 +19,8 @@ AMD64 defaults to the baseline (v1); the `amd64-v2` and `amd64-v3` downloads are
 opt-in for compatible CPUs. For a manual install, put the raw binary on `PATH`
 as `git-credential-r2ware` (`git-credential-r2ware.exe` on Windows). Releases
 also include ARM64 on all three systems and Linux ARMv5/v6/v7 and RISC-V 64.
-CI exercises the installed helper on Linux and Windows AMD64 and on both Mac
-architectures; the other release targets are cross-build verified.
+CI exercises the installed Linux AMD64 helper. Other targets are cross-built
+and verified but not run in CI.
 
 With mise active in your shell, configure Git:
 

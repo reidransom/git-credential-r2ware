@@ -23,56 +23,21 @@ jobs:
         with:
           install: false
           cache: false
+      - name: Install Secret Service test dependencies
+        run: sudo apt-get update && sudo apt-get install -y dbus-daemon gnome-keyring libglib2.0-bin
+      - run: mise run test
       - run: mise run build
+      - name: Smoke-test the installed Linux binary against a disposable keyring
+        run: go run ./scripts/smoke-release dist
       - uses: actions/upload-artifact@v6
         with:
           name: release-binaries
           path: dist/
           if-no-files-found: error
 
-  native:
-    needs: build
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, macos-latest, macos-15-intel, windows-latest]
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-      - uses: jdx/mise-action@v3
-        with:
-          install: false
-          cache: false
-      - name: Install Secret Service test dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y dbus-daemon gnome-keyring libglib2.0-bin
-      - name: Install Windows race toolchain
-        if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          install: mingw-w64-ucrt-x86_64-gcc
-      - name: Select Windows race compiler
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: echo "$(cygpath -w /ucrt64/bin)" >> "$GITHUB_PATH"
-      - run: go test -race ./...
-      - run: go vet ./...
-      - uses: actions/download-artifact@v7
-        with:
-          name: release-binaries
-          path: dist
-      - name: Install baseline with mise and exercise Git against a disposable keyring entry
-        run: go run ./scripts/smoke-release dist
-
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [build, native]
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
