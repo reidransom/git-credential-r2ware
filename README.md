@@ -2,7 +2,10 @@
 
 Git credential helper for r2ware Git gateways (`/auth/git/*` device flow + OS keyring storage).
 
-Supports macOS Keychain on Apple silicon and Intel Macs.
+Supports macOS Keychain on Apple silicon and Intel Macs. On Linux, the helper
+requires a user session D-Bus and an unlocked default Secret Service keyring.
+Set `R2WARE_GIT_NO_BROWSER=1` to print the approval URL without launching
+`xdg-open`. Manual approval still requires the keyring; there is no file fallback.
 
 ## Install & Configure (macOS)
 

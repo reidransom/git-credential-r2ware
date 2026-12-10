@@ -15,7 +15,6 @@ import (
 )
 
 const (
-	keychainService        = "r2ware-git-credential"
 	securityBinary         = "/usr/bin/security"
 	keychainTimeout        = 60 * time.Second
 	errSecItemNotFoundExit = 44

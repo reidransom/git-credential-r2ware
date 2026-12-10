@@ -1,8 +1,8 @@
-//go:build !darwin
+//go:build !darwin && !linux
 
 package main
 
-const unsupportedPlatformMessage = "git-credential-r2ware supports macOS only"
+const unsupportedPlatformMessage = "git-credential-r2ware is not supported on this platform"
 
 type unsupportedStore struct{}
 

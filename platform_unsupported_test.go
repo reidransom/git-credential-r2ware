@@ -1,4 +1,4 @@
-//go:build !darwin
+//go:build !darwin && !linux
 
 package main
 
@@ -22,7 +22,7 @@ func TestUnsupportedPlatformDefaultAdapters(t *testing.T) {
 	if code := helper.run([]string{"get"}); code != 1 {
 		t.Fatalf("expected exit 1 on unsupported platform, got %d", code)
 	}
-	want := "r2ware: git-credential-r2ware supports macOS only\n"
+	want := "r2ware: " + unsupportedPlatformMessage + "\n"
 	if stderr.String() != want {
 		t.Fatalf("stderr = %q, want %q", stderr.String(), want)
 	}

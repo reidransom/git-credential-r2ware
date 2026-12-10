@@ -7,6 +7,8 @@ import (
 	"strconv"
 )
 
+const keychainService = "r2ware-git-credential"
+
 // CredentialError is a fixed, safe-to-display diagnostic that never includes
 // secrets, HTTP response bodies, or subprocess output.
 type CredentialError struct {
