@@ -24,4 +24,4 @@ export GOOS=linux
 for v in 5 6 7; do GOARCH=arm GOARM=$v build "armv$v"; done
 GOARCH=riscv64 build riscv64
 (cd dist && shasum -a 256 git-credential-r2ware-* > checksums.txt)
-python3 scripts/verify-release.py dist
+GOOS="$(go env GOHOSTOS)" GOARCH="$(go env GOHOSTARCH)" go run ./scripts/verify-release dist
