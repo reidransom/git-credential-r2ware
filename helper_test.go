@@ -196,6 +196,81 @@ func TestGetDeviceFlowSuccess(t *testing.T) {
 	}
 }
 
+func TestGitSessionLifecycle(t *testing.T) {
+	for _, scopes := range [][2]string{{"preview", "publish"}, {"publish", "preview"}} {
+		t.Run(scopes[0], func(t *testing.T) {
+			granted := Record{SessionID: "session", RefreshToken: "refresh", AccessToken: "access", ExpiresAt: 200,
+				Name: "Lee", Email: "lee@example.com", Scope: scopes[0]}
+			updated := granted
+			updated.Name, updated.Email, updated.Scope = "Lee Smith", "smith@example.com", scopes[1]
+			identities := []Record{granted, updated}
+			var gets atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "POST /auth/git/device":
+					fmt.Fprint(w, `{"device_code":"challenge","user_code":"APPROVE"}`)
+				case "POST /auth/git/token":
+					json.NewEncoder(w).Encode(granted)
+				case "GET /auth/git/whoami":
+					i := gets.Add(1) - 1
+					if i >= int32(len(identities)) || r.Header.Get("Authorization") != "Bearer "+granted.AccessToken {
+						t.Error("unexpected identity request")
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					id := identities[i]
+					fmt.Fprintf(w, `{"name":%q,"email":%q,"scope":%q}`, id.Name, id.Email, id.Scope)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			scheme, host := serverProtocolHost(t, srv.URL)
+			store := newMemoryStore()
+			var out, diag bytes.Buffer
+			h := Helper{
+				Store: store, Browser: &mockBrowser{}, Getenv: envMap(nil),
+				Now:   func() time.Time { return time.Unix(100, 0) },
+				Stdin: strings.NewReader(fmt.Sprintf("protocol=%s\nhost=%s\n\n", scheme, host)),
+				Stdout: &out, Stderr: &diag,
+			}
+			run := func(args ...string) int {
+				out.Reset()
+				diag.Reset()
+				return h.run(args)
+			}
+			requireCached := func(want Record) {
+				t.Helper()
+				if got, err := store.Lookup(srv.URL); err != nil || got == nil || *got != want {
+					t.Fatalf("cached record: %+v, %v; want %+v", got, err, want)
+				}
+			}
+			if code := run("get"); code != 0 || out.String() != "username=r2ware\npassword=access\npassword_expiry_utc=200\n" {
+				t.Fatalf("get: exit %d, stdout %q, stderr %q", code, &out, &diag)
+			}
+			requireCached(granted)
+			for _, id := range identities {
+				var got WhoamiResult
+				want := WhoamiResult{Origin: srv.URL, Name: id.Name, Email: id.Email, Scope: id.Scope}
+				if code := run("whoami", "--json", srv.URL); code != 0 || diag.Len() != 0 || json.Unmarshal(out.Bytes(), &got) != nil || got != want {
+					t.Fatalf("whoami: exit %d, stdout %q, stderr %q; want %+v", code, &out, &diag, want)
+				}
+				requireCached(id)
+			}
+			if code := run("sign-out", srv.URL); code != 0 {
+				t.Fatalf("sign-out: exit %d, stderr %q", code, &diag)
+			}
+			if got, err := store.Lookup(srv.URL); err != nil || got != nil {
+				t.Fatalf("record after sign-out: %+v, %v", got, err)
+			}
+			if code := run("whoami", "--json", srv.URL); code != 1 || out.Len() != 0 || diag.String() != "r2ware: not signed in\n" {
+				t.Fatalf("whoami after sign-out: exit %d, stdout %q, stderr %q", code, &out, &diag)
+			}
+		})
+	}
+}
+
 func TestGetDeviceFlowNoBrowserEnv(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

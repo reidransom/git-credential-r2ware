@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -94,6 +95,117 @@ func TestConcurrentGetProcesses(t *testing.T) {
 			want := fmt.Sprintf("username=r2ware\npassword=%s\npassword_expiry_utc=%d\n", rec.AccessToken, expiry)
 			if winningOutput != want {
 				t.Fatalf("winning output %q does not match stored credential", winningOutput)
+			}
+		})
+	}
+}
+
+func TestWhoamiConcurrentSessionChange(t *testing.T) {
+	const identity = "GET /auth/git/whoami"
+	const refresh = "POST /auth/git/refresh"
+	for _, tc := range []struct {
+		name     string
+		requests []string // Pause the final response until sign-out or replacement finishes.
+		status   int
+		replace  bool
+	}{
+		{"metadata after sign-out", []string{identity}, http.StatusOK, false},
+		{"terminal GET 401 after replacement", []string{refresh, identity}, http.StatusUnauthorized, true},
+		{"refresh 401 after replacement", []string{identity, refresh}, http.StatusUnauthorized, true},
+		{"successful refresh after replacement", []string{identity, refresh}, http.StatusOK, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initial := Record{SessionID: "session", RefreshToken: "refresh", AccessToken: "old", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+			// Only the access token distinguishes the replacement from the in-flight snapshot.
+			replacement := initial
+			replacement.AccessToken = "replacement"
+			if tc.requests[0] == refresh {
+				initial.ExpiresAt = 1 // Force refresh before the terminal GET.
+			}
+			arrived, release := make(chan struct{}), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(release) })
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				request := r.Method + " " + r.URL.Path
+				switch request {
+				case "POST /auth/git/device":
+					fmt.Fprint(w, `{"device_code":"challenge","user_code":"APPROVE"}`)
+					return
+				case "POST /auth/git/token":
+					json.NewEncoder(w).Encode(replacement)
+					return
+				}
+				i := int(calls.Add(1)) - 1
+				if i >= len(tc.requests) || request != tc.requests[i] {
+					t.Errorf("unexpected request %d: %s", i+1, request)
+					http.NotFound(w, r)
+					return
+				}
+				status := http.StatusOK
+				if i == len(tc.requests)-1 {
+					close(arrived)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return
+					}
+					status = tc.status
+				} else if request == identity {
+					status = http.StatusUnauthorized // Trigger a refresh.
+				}
+				w.WriteHeader(status)
+				if status == http.StatusOK {
+					if request == refresh {
+						fmt.Fprintf(w, `{"access_token":"refreshed","expires_at":%d}`, replacement.ExpiresAt)
+					} else {
+						fmt.Fprint(w, `{"name":"New","email":"new@example.com","scope":"publish"}`)
+					}
+				}
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			store := processStore(dir)
+			if err := store.Save(srv.URL, &initial); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			whoami := helperProcessCommand(t, dir, "whoami", "--json", srv.URL)
+			whoami.Stdout, whoami.Stderr = &stdout, &stderr
+			done := make(chan struct{})
+			var whoamiErr error
+			go func() {
+				whoamiErr = whoami.Run()
+				close(done)
+			}()
+			defer func() { resume(); <-done }()
+			select {
+			case <-arrived:
+			case <-done:
+				t.Fatalf("whoami exited before HTTP barrier: %v, stderr %q", whoamiErr, &stderr)
+			}
+			if out, err := helperProcessCommand(t, dir, "sign-out", srv.URL).CombinedOutput(); err != nil {
+				t.Fatalf("concurrent sign-out: %v, output %q", err, out)
+			}
+			wantDiag := "r2ware: not signed in\n"
+			if tc.replace {
+				// Sign in again through the real get path while whoami is still blocked.
+				scheme, host := serverProtocolHost(t, srv.URL)
+				get := helperProcessCommand(t, dir, "get")
+				get.Stdin = strings.NewReader(fmt.Sprintf("protocol=%s\nhost=%s\n\n", scheme, host))
+				if out, err := get.CombinedOutput(); err != nil {
+					t.Fatalf("replacement get: %v, output %q", err, out)
+				}
+				wantDiag = "r2ware: Git session changed; retry\n"
+			}
+			resume()
+			<-done
+			var exit *exec.ExitError
+			if !errors.As(whoamiErr, &exit) || exit.ExitCode() != 1 || stdout.Len() != 0 || stderr.String() != wantDiag {
+				t.Fatalf("stale whoami: %v, stdout %q, stderr %q; want %q", whoamiErr, &stdout, &stderr, wantDiag)
+			}
+			rec, err := store.Lookup(srv.URL)
+			if err != nil || (tc.replace && (rec == nil || *rec != replacement)) || (!tc.replace && rec != nil) {
+				t.Fatalf("stale whoami changed final record: %+v, %v", rec, err)
 			}
 		})
 	}
