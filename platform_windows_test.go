@@ -2,7 +2,6 @@ package main
 
 import (
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -45,23 +44,14 @@ func TestWindowsCredentialManager(t *testing.T) {
 	save(second, b)
 	check(first, a)
 
-	// Exercise the actual API boundary on the serialized bytes, including
-	// an escaped character whose JSON representation is longer than 1 byte.
-	fit := *a
-	fit.AccessToken = "<&>"
-	blob, err := json.Marshal(fit)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fit.AccessToken += strings.Repeat("x", 2560-len(blob))
-	save(first, &fit)
-	check(first, &fit)
-	oversize := fit
-	oversize.AccessToken += "x"
-	if err := store.Save(first, &oversize); err == nil || err.Error() != "credential is too large for Windows Credential Manager" {
-		t.Fatal("expected a fixed oversize error")
-	}
-	check(first, &fit)
+	core := exerciseWindowsBlobBoundary(t, func(input *Record) (*Record, error) {
+		if err := store.Save(first, input); err != nil {
+			return nil, err
+		}
+		return store.Lookup(first)
+	})
+	// A rejected oversize credential must not replace the prior record.
+	check(first, &core)
 
 	cred := wincred.NewGenericCredential(windowsTarget(first))
 	cred.CredentialBlob = []byte(`{"access_token":"synthetic"}`)

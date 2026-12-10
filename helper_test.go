@@ -354,6 +354,8 @@ func TestGetRefreshesExpiredAccessToken(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"access_token": "gitat_fresh",
 			"expires_at":   newExp,
+			"name":         "Renée",
+			"scope":        "publish",
 		})
 	}))
 	defer srv.Close()
@@ -365,6 +367,9 @@ func TestGetRefreshesExpiredAccessToken(t *testing.T) {
 		RefreshToken: "gitr_keepme",
 		AccessToken:  "gitat_stale",
 		ExpiresAt:    now.Add(-1 * time.Second).Unix(),
+		Name:         "Old Name",
+		Email:        "retained@example.com",
+		Scope:        "preview",
 	})
 
 	var stdout, stderr bytes.Buffer
@@ -391,6 +396,9 @@ func TestGetRefreshesExpiredAccessToken(t *testing.T) {
 	}
 	if updated.SessionID != "sess_keepme" || updated.RefreshToken != "gitr_keepme" {
 		t.Fatalf("refresh must preserve session_id and refresh_token, got %+v", updated)
+	}
+	if updated.Name != "Renée" || updated.Email != "retained@example.com" || updated.Scope != "publish" {
+		t.Fatal("refresh must update supplied metadata and retain omitted fields")
 	}
 }
 
@@ -965,4 +973,128 @@ func TestParseRecordJSONValidation(t *testing.T) {
 			t.Fatalf("expected parseRecordJSON to reject %s", raw)
 		}
 	}
+}
+
+func TestIdentityWireParsing(t *testing.T) {
+	const origin = "https://example.invalid"
+	core := Record{SessionID: "s", RefreshToken: "r", AccessToken: "a", ExpiresAt: 42}
+	base := map[string]any{"session_id": "s", "refresh_token": "r", "access_token": "a", "expires_at": 42}
+	encode := func(v any) []byte {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	legacy := encode(base)
+	if got, err := parseRecordJSON(legacy); err != nil || !isValidRecord(got) || *got != core {
+		t.Fatalf("legacy record: got %v, error %v", got, err)
+	}
+	if got, err := parseAccessJSON(legacy, &core); err != nil || got == nil || *got != core {
+		t.Fatalf("legacy refresh: got %v, error %v", got, err)
+	}
+	base["name"], base["email"] = "Renée 山田", "r@example.com"
+	for _, scope := range []string{"preview", "publish"} {
+		base["scope"] = scope
+		data := encode(base)
+		want := core
+		want.Name, want.Email, want.Scope = "Renée 山田", "r@example.com", scope
+		if got, err := parseRecordJSON(data); err != nil || got == nil || *got != want {
+			t.Fatalf("enriched record: got %v, error %v", got, err)
+		}
+		if got, err := parseAccessJSON(data, &core); err != nil || got == nil || *got != want {
+			t.Fatalf("enriched refresh: got %v, error %v", got, err)
+		}
+		identity := WhoamiResult{Origin: origin, Name: want.Name, Email: want.Email, Scope: scope}
+		if got, err := parseWhoamiJSON(origin, data); err != nil || got == nil || *got != identity {
+			t.Fatalf("live identity: got %v, error %v", got, err)
+		}
+	}
+	for _, field := range []string{"name", "email", "scope"} {
+		saved := base[field]
+		delete(base, field)
+		if _, err := parseWhoamiJSON(origin, encode(base)); err == nil {
+			t.Errorf("live identity accepted missing %s", field)
+		}
+		base[field] = ""
+		if _, err := parseWhoamiJSON(origin, encode(base)); err == nil {
+			t.Errorf("live identity accepted empty %s", field)
+		}
+		base[field] = saved
+	}
+
+	reject := func(field, value string) {
+		t.Helper()
+		saved := base[field]
+		base[field] = value
+		data := encode(base)
+		base[field] = saved
+		if _, err := parseRecordJSON(data); err == nil {
+			t.Errorf("record accepted %s %q", field, value)
+		}
+		if _, err := parseAccessJSON(data, &core); err == nil {
+			t.Errorf("refresh accepted %s %q", field, value)
+		}
+		if _, err := parseWhoamiJSON(origin, data); err == nil {
+			t.Errorf("live identity accepted %s %q", field, value)
+		}
+	}
+	reject("scope", "admin")
+	for _, field := range []string{"name", "email"} {
+		for _, control := range []rune{'\x1b', '\b', '\r', '\n', 0, '\x7f', '\u0085'} {
+			reject(field, "a"+string(control)+"z")
+		}
+	}
+}
+
+func TestWindowsBlobBoundary(t *testing.T) {
+	exerciseWindowsBlobBoundary(t, func(input *Record) (*Record, error) {
+		blob, err := marshalWindowsBlob(input)
+		if err != nil {
+			return nil, err
+		}
+		return parseRecordJSON(blob)
+	})
+}
+
+// Exercise the byte boundary in the portable codec and in Windows Credential Manager.
+func exerciseWindowsBlobBoundary(t *testing.T, roundTrip func(*Record) (*Record, error)) Record {
+	t.Helper()
+	size := func(rec *Record) int {
+		t.Helper()
+		b, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(b)
+	}
+	check := func(input, want Record) {
+		t.Helper()
+		original := input
+		got, err := roundTrip(&input)
+		if err != nil || got == nil || *got != want {
+			t.Fatalf("Windows credential round-trip mismatch (error: %v)", err)
+		}
+		if input != original {
+			t.Fatal("saving changed caller's credential")
+		}
+	}
+	fit := Record{
+		SessionID: "s", RefreshToken: "r", AccessToken: "<&>", ExpiresAt: 42,
+		Name: "Renée <R>", Email: "r@example.com", Scope: "publish",
+	}
+	fit.AccessToken += strings.Repeat("x", 2560-size(&fit))
+	check(fit, fit)
+	fallback := fit
+	fallback.AccessToken += "x"
+	core := fallback
+	core.Name, core.Email, core.Scope = "", "", ""
+	check(fallback, core)
+	oversize := fallback
+	oversize.AccessToken += strings.Repeat("x", 2561-size(&core))
+	if _, err := roundTrip(&oversize); err == nil || err.Error() != "credential is too large for Windows Credential Manager" {
+		t.Fatal("expected a fixed oversize error")
+	}
+	return core
 }

@@ -249,16 +249,7 @@ func (h *Helper) fetchRefreshedRecord(origin string, existing *Record) (*Record,
 	if status != http.StatusOK {
 		return nil, &CredentialError{Message: "Git credential refresh failed"}
 	}
-	accessToken, expiresAt, err := parseAccessJSON(body)
-	if err != nil {
-		return nil, err
-	}
-	return &Record{
-		SessionID:    existing.SessionID,
-		RefreshToken: existing.RefreshToken,
-		AccessToken:  accessToken,
-		ExpiresAt:    expiresAt,
-	}, nil
+	return parseAccessJSON(body, existing)
 }
 
 func (h *Helper) postJSON(endpoint string, payload any) (int, []byte, error) {

@@ -1,14 +1,10 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 
 	"github.com/danieljoos/wincred"
 )
-
-// CRED_MAX_CREDENTIAL_BLOB_SIZE (wincred.h) is in bytes, not characters.
-const maxWindowsCredentialBlob = 5 * 512
 
 var errWindowsKeyring = &CredentialError{Message: "OS keyring operation failed"}
 
@@ -37,12 +33,9 @@ func (windowsStore) Save(origin string, rec *Record) error {
 	if !isValidRecord(rec) {
 		return &CredentialError{Message: "invalid credential payload"}
 	}
-	blob, err := json.Marshal(rec)
+	blob, err := marshalWindowsBlob(rec)
 	if err != nil {
-		return &CredentialError{Message: "invalid credential payload"}
-	}
-	if len(blob) > maxWindowsCredentialBlob {
-		return &CredentialError{Message: "credential is too large for Windows Credential Manager"}
+		return err
 	}
 	// NewGenericCredential uses PersistLocalMachine: current user, across
 	// logons on this machine, without roaming to other computers.
