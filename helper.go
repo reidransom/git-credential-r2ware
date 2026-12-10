@@ -66,6 +66,8 @@ func (h *Helper) run(args []string) int {
 	switch args[0] {
 	case "sign-out":
 		err = h.signOut(args[1:])
+	case "whoami":
+		err = h.whoami(args[1:])
 	case "get", "store", "erase":
 		if len(args) != 1 {
 			return 0
@@ -87,23 +89,114 @@ func (h *Helper) run(args []string) int {
 }
 
 func (h *Helper) signOut(args []string) error {
-	var rawOrigin string
-	switch len(args) {
-	case 0:
-		rawOrigin = h.getenv("R2WARE_GIT_ORIGIN")
-		if rawOrigin == "" {
-			rawOrigin = "https://r2ware.dev"
-		}
-	case 1:
-		rawOrigin = args[0]
-	default:
+	if len(args) > 1 {
 		return &CredentialError{Message: "usage: git-credential-r2ware sign-out [origin]"}
 	}
-	origin, err := parseOrigin(rawOrigin, true)
+	origin, err := h.commandOrigin(args)
 	if err != nil {
 		return err
 	}
 	return h.handleErase(origin.url, credentialFields{})
+}
+
+// commandOrigin resolves an optional positional origin for non-Git commands.
+func (h *Helper) commandOrigin(positional []string) (parsedOrigin, error) {
+	if len(positional) != 0 {
+		return parseOrigin(positional[0], true)
+	}
+	raw := h.getenv("R2WARE_GIT_ORIGIN")
+	if raw == "" {
+		raw = "https://r2ware.dev"
+	}
+	return parseOrigin(raw, true)
+}
+
+func (h *Helper) whoami(args []string) error {
+	var positional []string
+	jsonOutput := false
+	for i, arg := range args {
+		switch {
+		case arg == "--json" && !jsonOutput:
+			jsonOutput = true
+		case !strings.HasPrefix(arg, "-") && positional == nil:
+			positional = args[i : i+1]
+		default:
+			return &CredentialError{Message: "usage: git-credential-r2ware whoami [--json] [origin]"}
+		}
+	}
+	origin, err := h.commandOrigin(positional)
+	if err != nil {
+		return err
+	}
+	live, err := h.verifiedIdentity(origin.url)
+	if err != nil {
+		return err
+	}
+	if jsonOutput {
+		err = json.NewEncoder(h.stdout()).Encode(live)
+	} else {
+		_, err = fmt.Fprintf(h.stdout(), "Origin: %s\nName: %s\nEmail: %s\nScope: %s\n", live.Origin, live.Name, live.Email, live.Scope)
+	}
+	if err != nil {
+		return &CredentialError{Message: "unable to write Git credential output"}
+	}
+	return nil
+}
+
+func (h *Helper) verifiedIdentity(origin string) (*WhoamiResult, error) {
+	rec, err := h.lookupSnapshot(origin)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		return nil, &CredentialError{Message: "not signed in"}
+	}
+	if !isValidRecord(rec) {
+		return nil, &CredentialError{Message: "invalid stored Git credential"}
+	}
+
+	refresh := rec.ExpiresAt <= h.now().Unix()
+	for {
+		if refresh {
+			rec, err = h.refreshRecord(origin, rec)
+			if err != nil {
+				return nil, err
+			}
+		}
+		status, body, err := h.getJSONBearer(origin+"/auth/git/whoami", rec.AccessToken)
+		if err != nil {
+			return nil, err
+		}
+		switch status {
+		case http.StatusUnauthorized:
+			if refresh {
+				return nil, h.invalidateSession(origin, rec)
+			}
+			if err := h.withSnapshot(origin, rec, nil); err != nil {
+				return nil, err
+			}
+			refresh = true
+		case http.StatusOK:
+			live, err := parseWhoamiJSON(origin, body)
+			if err != nil {
+				return nil, err
+			}
+			err = h.withSnapshot(origin, rec, func(current *Record) error {
+				if current.Name == live.Name && current.Email == live.Email && current.Scope == live.Scope {
+					return nil
+				}
+				next := *current
+				next.Name, next.Email, next.Scope = live.Name, live.Email, live.Scope
+				return h.Store.Save(origin, &next)
+			})
+			if err != nil {
+				return nil, err
+			}
+			return live, nil
+		default:
+			return nil, &CredentialError{Message: "unable to verify Git account"}
+		}
+	}
 }
 
 func (h *Helper) handle(action string) error {
@@ -253,10 +346,6 @@ func (h *Helper) fetchRefreshedRecord(origin string, existing *Record) (*Record,
 }
 
 func (h *Helper) postJSON(endpoint string, payload any) (int, []byte, error) {
-	client, err := h.httpClient()
-	if err != nil {
-		return 0, nil, err
-	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return 0, nil, &CredentialError{Message: "unable to encode Git credential request"}
@@ -266,6 +355,23 @@ func (h *Helper) postJSON(endpoint string, payload any) (int, []byte, error) {
 		return 0, nil, &CredentialError{Message: "unable to build Git credential request"}
 	}
 	req.Header.Set("Content-Type", "application/json")
+	return h.sendJSON(req)
+}
+
+func (h *Helper) getJSONBearer(endpoint, bearerToken string) (int, []byte, error) {
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, nil, &CredentialError{Message: "unable to build Git credential request"}
+	}
+	req.Header.Set("Authorization", "Bearer "+bearerToken)
+	return h.sendJSON(req)
+}
+
+func (h *Helper) sendJSON(req *http.Request) (int, []byte, error) {
+	client, err := h.httpClient()
+	if err != nil {
+		return 0, nil, err
+	}
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := client.Do(req)

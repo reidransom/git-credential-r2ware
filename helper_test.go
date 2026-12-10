@@ -631,6 +631,275 @@ func TestSignOut(t *testing.T) {
 	}
 }
 
+// Run the request handler synchronously so tests can advance the clock or
+// change the keyring exactly between a request and its response.
+type whoamiTransport http.HandlerFunc
+
+func (serve whoamiTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		defer req.Body.Close()
+	}
+	w := httptest.NewRecorder()
+	serve(w, req)
+	return w.Result(), nil
+}
+
+const whoamiOrigin = "https://r2ware.dev"
+
+func whoamiTestRecord() Record {
+	return Record{SessionID: "sess_PRIVATE", RefreshToken: "gitr_PRIVATE", AccessToken: "gitat_PRIVATE", ExpiresAt: 200}
+}
+
+func runWhoami(t *testing.T, h Helper, serve http.HandlerFunc, args ...string) (int, string, string) {
+	t.Helper()
+	if serve == nil {
+		serve = func(w http.ResponseWriter, r *http.Request) { t.Fatalf("unexpected %s %s", r.Method, r.URL.Path) }
+	}
+	h.HTTPClient = &http.Client{Transport: whoamiTransport(serve)}
+	if h.Getenv == nil {
+		h.Getenv = envMap(nil)
+	}
+	if h.Now == nil {
+		h.Now = func() time.Time { return time.Unix(100, 0) }
+	}
+	var out, diag bytes.Buffer
+	browser := &mockBrowser{}
+	h.Stdout, h.Stderr, h.Browser = &out, &diag, browser
+	code := h.run(append([]string{"whoami"}, args...))
+	if len(browser.opened) != 0 {
+		t.Fatal("whoami launched a browser")
+	}
+	for _, secret := range []string{"sess_PRIVATE", "gitr_PRIVATE", "gitat_PRIVATE", "gitat_FRESH", "PRIVATE_BODY"} {
+		if strings.Contains(out.String(), secret) || strings.Contains(diag.String(), secret) {
+			t.Fatal("whoami printed secret data")
+		}
+	}
+	return code, out.String(), diag.String()
+}
+
+func TestWhoamiLiveIdentity(t *testing.T) {
+	const custom = "https://git.example.com"
+	for _, tc := range []struct {
+		name, origin, pinned string
+		args                 []string
+		json, cached         bool
+	}{
+		{"human default", whoamiOrigin, "", nil, false, false},
+		{"configured", custom, "https://GIT.EXAMPLE.COM/", []string{"--json"}, true, true},
+		{"flag first", custom, whoamiOrigin, []string{"--json", custom}, true, false},
+		{"flag last", custom, whoamiOrigin, []string{custom, "--json"}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newMemoryStore()
+			before := whoamiTestRecord()
+			want := before
+			want.Name, want.Email, want.Scope = "Renée", "renee@example.com", "publish"
+			if tc.cached {
+				before = want
+			}
+			store.records[tc.origin] = &before
+			gets := 0
+			code, out, diag := runWhoami(t, Helper{Store: store, Getenv: envMap(map[string]string{"R2WARE_GIT_ORIGIN": tc.pinned})}, func(w http.ResponseWriter, r *http.Request) {
+				gets++
+				if r.Method != "GET" || r.URL.String() != tc.origin+"/auth/git/whoami" ||
+					r.Header.Get("Accept") != "application/json" || r.Header.Get("Authorization") != "Bearer "+before.AccessToken {
+					t.Fatal("incorrect identity request")
+				}
+				fmt.Fprint(w, `{"origin":"https://wrong.example","name":"Renée","email":"renee@example.com","scope":"publish","session_id":"sess_PRIVATE"}`)
+			}, tc.args...)
+			if code != 0 || diag != "" || gets != 1 || *store.records[tc.origin] != want {
+				t.Fatalf("whoami exit %d, stderr %q, GETs %d, identity cached = %t", code, diag, gets, *store.records[tc.origin] == want)
+			}
+			if tc.cached && store.saveCalls != 0 {
+				t.Fatal("rewrote unchanged metadata")
+			}
+			if tc.json {
+				var fields map[string]string
+				if strings.Count(out, "\n") != 1 || !strings.HasSuffix(out, "\n") || json.Unmarshal([]byte(out), &fields) != nil ||
+					len(fields) != 4 || fields["origin"] != tc.origin || fields["name"] != want.Name || fields["email"] != want.Email || fields["scope"] != want.Scope {
+					t.Fatalf("unexpected JSON output: %q", out)
+				}
+			} else if wantOut := "Origin: " + tc.origin + "\nName: Renée\nEmail: renee@example.com\nScope: publish\n"; out != wantOut {
+				t.Fatalf("unexpected human output: %q", out)
+			}
+		})
+	}
+}
+
+func TestWhoamiFailsBeforeRequest(t *testing.T) {
+	const usage = "usage: git-credential-r2ware whoami [--json] [origin]"
+	keyringErr := &CredentialError{Message: "OS keyring operation failed"}
+	for _, tc := range []struct {
+		name, diagnostic string
+		args             []string
+		record           *Record
+		lookupErr        error
+	}{
+		{"missing", "not signed in", nil, nil, nil},
+		{"keyring unavailable", keyringErr.Message, nil, nil, keyringErr},
+		{"invalid record", "invalid stored Git credential", nil, &Record{}, nil},
+		{"unknown flag", usage, []string{"--verbose"}, nil, nil},
+		{"extra origin", usage, []string{whoamiOrigin, whoamiOrigin}, nil, nil},
+		{"duplicate flag", usage, []string{"--json", "--json"}, nil, nil},
+		{"invalid origin", "invalid Git origin", []string{whoamiOrigin + "/path"}, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newMemoryStore()
+			if tc.record != nil {
+				store.records[whoamiOrigin] = tc.record
+			}
+			store.lookupErr = tc.lookupErr
+			code, out, diag := runWhoami(t, Helper{Store: store}, nil, tc.args...)
+			if code != 1 || out != "" || diag != "r2ware: "+tc.diagnostic+"\n" || store.saveCalls != 0 || store.deleteCalls != 0 {
+				t.Fatalf("exit %d, stdout %q, stderr %q, saves %d, deletes %d", code, out, diag, store.saveCalls, store.deleteCalls)
+			}
+		})
+	}
+}
+
+func TestWhoamiRefresh(t *testing.T) {
+	for _, trigger := range []string{"expired", "GET 401"} {
+		for _, outcome := range []string{"verified", "refresh 401", "terminal GET 401", "expires now", "expired in transit"} {
+			t.Run(trigger+"/"+outcome, func(t *testing.T) {
+				store := newMemoryStore()
+				rec := whoamiTestRecord()
+				now := int64(100)
+				if trigger == "expired" {
+					rec.ExpiresAt = now
+				}
+				store.records[whoamiOrigin] = &rec
+				var requests []string
+				code, out, diag := runWhoami(t, Helper{Store: store, Now: func() time.Time { return time.Unix(now, 0) }}, func(w http.ResponseWriter, r *http.Request) {
+					// The upper bound also catches accidental retry loops.
+					if len(requests) >= 3 {
+						t.Fatal("unexpected extra request")
+					}
+					switch r.URL.Path {
+					case "/auth/git/refresh":
+						requests = append(requests, "refresh")
+						var body map[string]string
+						if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&body) != nil || body["refresh_token"] != rec.RefreshToken {
+							t.Fatal("incorrect refresh request")
+						}
+						if outcome == "refresh 401" {
+							http.Error(w, "PRIVATE_BODY", http.StatusUnauthorized)
+							return
+						}
+						now = 150
+						expiry := int64(300)
+						if outcome == "expires now" {
+							expiry = now
+						} else if outcome == "expired in transit" {
+							expiry = now - 1
+						}
+						fmt.Fprintf(w, `{"access_token":"gitat_FRESH","expires_at":%d}`, expiry)
+					case "/auth/git/whoami":
+						switch r.Header.Get("Authorization") {
+						case "Bearer " + rec.AccessToken:
+							requests = append(requests, "old")
+							http.Error(w, "PRIVATE_BODY", http.StatusUnauthorized)
+						case "Bearer gitat_FRESH":
+							requests = append(requests, "fresh")
+							if fresh := store.records[whoamiOrigin]; fresh == nil || fresh.AccessToken != "gitat_FRESH" || fresh.ExpiresAt != 300 {
+								t.Fatal("used fresh credential before saving it")
+							}
+							if outcome == "terminal GET 401" {
+								http.Error(w, "PRIVATE_BODY", http.StatusUnauthorized)
+							} else {
+								fmt.Fprint(w, `{"name":"A","email":"a@example.com","scope":"preview"}`)
+							}
+						default:
+							t.Fatal("incorrect bearer token")
+						}
+					default:
+						t.Fatalf("unexpected path %s", r.URL.Path)
+					}
+				})
+				wantRequests := "refresh"
+				if trigger == "GET 401" {
+					wantRequests = "old refresh"
+				}
+				wantDiag := ""
+				switch outcome {
+				case "verified":
+					wantRequests += " fresh"
+					saved := store.records[whoamiOrigin]
+					if code != 0 || out != "Origin: "+whoamiOrigin+"\nName: A\nEmail: a@example.com\nScope: preview\n" || saved == nil || saved.AccessToken != "gitat_FRESH" || saved.Scope != "preview" {
+						t.Fatal("refreshed session was not verified and cached")
+					}
+				case "refresh 401", "terminal GET 401":
+					if outcome == "terminal GET 401" {
+						wantRequests += " fresh"
+					}
+					wantDiag = "r2ware: session is no longer valid; retry to sign in\n"
+					if store.records[whoamiOrigin] != nil || store.deleteCalls != 1 {
+						t.Fatal("revoked session not removed")
+					}
+				default:
+					wantDiag = "r2ware: server returned an expired credential\n"
+					if saved := store.records[whoamiOrigin]; saved == nil || *saved != rec || store.saveCalls != 0 || store.deleteCalls != 0 {
+						t.Fatal("expired refresh mutated original session")
+					}
+				}
+				if diag != wantDiag || (wantDiag != "" && (code != 1 || out != "")) || strings.Join(requests, " ") != wantRequests {
+					t.Fatalf("exit %d, stdout %q, stderr %q, requests %v", code, out, diag, requests)
+				}
+			})
+		}
+	}
+}
+
+func TestWhoamiRejectsUnverifiedIdentity(t *testing.T) {
+	for _, args := range [][]string{nil, {"--json"}} {
+		for _, tc := range []struct {
+			name, body, diagnostic string
+			status                 int
+		}{
+			{"escape", `{"name":"\u001b[0m","email":"a@example.com","scope":"preview"}`, "invalid Git account identity", 200},
+			{"backspace", `{"name":"A","email":"a\b@example.com","scope":"preview"}`, "invalid Git account identity", 200},
+			{"missing scope", `{"name":"A","email":"a@example.com"}`, "invalid Git account identity", 200},
+			{"unavailable", "PRIVATE_BODY", "unable to verify Git account", 404},
+			{"oversized", strings.Repeat("x", maxResponseBytes+1), "Git authentication response too large", 200},
+		} {
+			t.Run(strings.Join(args, "")+"/"+tc.name, func(t *testing.T) {
+				store := newMemoryStore()
+				rec := whoamiTestRecord()
+				rec.Name, rec.Email, rec.Scope = "Cached", "cached@example.com", "publish"
+				store.records[whoamiOrigin] = &rec
+				code, out, diag := runWhoami(t, Helper{Store: store}, func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, tc.body)
+				}, args...)
+				if code != 1 || out != "" || diag != "r2ware: "+tc.diagnostic+"\n" || store.saveCalls != 0 || store.deleteCalls != 0 {
+					t.Fatalf("exit %d, stdout %q, stderr %q, saves %d, deletes %d", code, out, diag, store.saveCalls, store.deleteCalls)
+				}
+			})
+		}
+	}
+}
+
+func TestWhoamiRechecksSessionBeforeAcceptingOrRefreshing(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusUnauthorized} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			store := newMemoryStore()
+			rec := whoamiTestRecord()
+			rec.Name, rec.Email, rec.Scope = "A", "a@example.com", "publish"
+			store.records[whoamiOrigin] = &rec
+			code, out, diag := runWhoami(t, Helper{Store: store}, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/auth/git/whoami" {
+					t.Fatal("attempted refresh after sign-out")
+				}
+				delete(store.records, whoamiOrigin)
+				w.WriteHeader(status)
+				fmt.Fprint(w, `{"name":"A","email":"a@example.com","scope":"publish"}`)
+			}, "--json")
+			if code != 1 || out != "" || diag != "r2ware: not signed in\n" || store.saveCalls != 0 || store.deleteCalls != 0 {
+				t.Fatalf("exit %d, stdout %q, stderr %q, saves %d, deletes %d", code, out, diag, store.saveCalls, store.deleteCalls)
+			}
+		})
+	}
+}
+
 func TestOriginHostUsernameFilteringAndRejections(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	exp := now.Add(5 * time.Minute).Unix()
