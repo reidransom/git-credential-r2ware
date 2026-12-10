@@ -103,7 +103,7 @@ func (h *Helper) signOut(args []string) error {
 	if err != nil {
 		return err
 	}
-	return h.Store.Delete(origin.url)
+	return h.handleErase(origin.url, credentialFields{})
 }
 
 func (h *Helper) handle(action string) error {
@@ -136,38 +136,36 @@ func (h *Helper) handle(action string) error {
 }
 
 func (h *Helper) handleGet(origin string) error {
-	rec, err := h.Store.Lookup(origin)
+	rec, err := h.lookupSnapshot(origin)
 	if err != nil {
 		return err
 	}
-	nowUnix := h.now().Unix()
+	// Approval and refresh can take arbitrarily long; only their commits lock.
 	if rec == nil {
 		rec, err = h.deviceLogin(origin)
 		if err != nil {
 			return err
 		}
+		err = h.saveFreshRecord(origin, nil, rec)
 	} else if !isValidRecord(rec) {
 		return &CredentialError{Message: "invalid stored Git credential"}
-	} else if rec.ExpiresAt > nowUnix {
+	} else if rec.ExpiresAt > h.now().Unix() {
 		return h.writeCredential(rec)
 	} else {
 		rec, err = h.refreshRecord(origin, rec)
-		if err != nil {
-			return err
-		}
 	}
 
-	if rec.ExpiresAt <= h.now().Unix() {
-		return &CredentialError{Message: "server returned an expired credential"}
-	}
-	if err := h.Store.Save(origin, rec); err != nil {
+	if err != nil {
 		return err
 	}
 	return h.writeCredential(rec)
 }
 
 func (h *Helper) handleErase(origin string, fields credentialFields) error {
-	if fields.hasPassword {
+	return withOriginLock(origin, func() error {
+		if !fields.hasPassword {
+			return h.Store.Delete(origin)
+		}
 		rec, err := h.Store.Lookup(origin)
 		if err != nil {
 			return err
@@ -182,8 +180,8 @@ func (h *Helper) handleErase(origin string, fields credentialFields) error {
 		if rec.ExpiresAt <= h.now().Unix() {
 			return nil
 		}
-	}
-	return h.Store.Delete(origin)
+		return h.Store.Delete(origin)
+	})
 }
 
 func (h *Helper) deviceLogin(origin string) (*Record, error) {
@@ -238,7 +236,7 @@ func (h *Helper) deviceLogin(origin string) (*Record, error) {
 	}
 }
 
-func (h *Helper) refreshRecord(origin string, existing *Record) (*Record, error) {
+func (h *Helper) fetchRefreshedRecord(origin string, existing *Record) (*Record, error) {
 	status, body, err := h.postJSON(origin+"/auth/git/refresh", map[string]string{
 		"refresh_token": existing.RefreshToken,
 	})
@@ -246,10 +244,7 @@ func (h *Helper) refreshRecord(origin string, existing *Record) (*Record, error)
 		return nil, err
 	}
 	if status == http.StatusUnauthorized {
-		if delErr := h.Store.Delete(origin); delErr != nil {
-			return nil, delErr
-		}
-		return nil, &CredentialError{Message: "session is no longer valid; retry to sign in"}
+		return nil, h.invalidateSession(origin, existing)
 	}
 	if status != http.StatusOK {
 		return nil, &CredentialError{Message: "Git credential refresh failed"}
