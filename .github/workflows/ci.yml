@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
@@ -19,36 +19,83 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-          cache-dependency-path: go.mod
       - uses: jdx/mise-action@v3
         with:
           install: false
           cache: false
-      - run: mise run test
       - run: mise run build
       - uses: actions/upload-artifact@v6
         with:
-          name: macos-binaries
-          path: dist/git-credential-r2ware-darwin-*
+          name: release-binaries
+          path: dist/
           if-no-files-found: error
+
+  native:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-latest, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: jdx/mise-action@v3
+        with:
+          install: false
+          cache: false
+      - name: Install Secret Service test dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y dbus-daemon gnome-keyring libglib2.0-bin
+      - name: Install Windows race toolchain
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Select Windows race compiler
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: echo "$(cygpath -w /ucrt64/bin)" >> "$GITHUB_PATH"
+      - run: go test -race ./...
+      - run: go vet ./...
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-binaries
+          path: dist
+      - name: Install baseline with mise and exercise Git against a disposable keyring entry
+        run: python scripts/smoke-release.py dist
 
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    needs: [build, native]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
       - uses: actions/download-artifact@v7
         with:
-          name: macos-binaries
+          name: release-binaries
           path: dist
-      - name: Publish GitHub release
+      - name: Verify exact asset set, build metadata and SHA-256 before publishing
+        run: python3 scripts/verify-release.py dist
+      - name: Publish and compare the downloaded release with the tested artifact
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" --verify-tag --generate-notes \
-            dist/git-credential-r2ware-darwin-arm64 \
-            dist/git-credential-r2ware-darwin-amd64
+          gh release create "$TAG" --verify-tag --generate-notes dist/*
+          gh release download "$TAG" --dir "$RUNNER_TEMP/published"
+          diff -qr dist "$RUNNER_TEMP/published"
