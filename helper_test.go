@@ -958,6 +958,7 @@ func TestParseRecordJSONValidation(t *testing.T) {
 		`{"session_id":"s","refresh_token":"r","access_token":"a\ninjected=1","expires_at":1800000000}`,
 		`{"session_id":"s","refresh_token":"r","access_token":"a","expires_at":0}`,
 		`{"session_id":"s","refresh_token":"r","access_token":"a","expires_at":-5}`,
+		`{"session_id":"s","refresh_token":"r","access_token":"a","expires_at":1800000000} {}`,
 	}
 	for _, raw := range badPayloads {
 		if _, err := parseRecordJSON([]byte(raw)); err == nil {

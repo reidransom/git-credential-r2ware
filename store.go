@@ -56,17 +56,9 @@ type deviceWire struct {
 	UserCode   *string `json:"user_code"`
 }
 
-func decodeJSONStrict(data []byte, dst any) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	if err := dec.Decode(dst); err != nil {
-		return err
-	}
-	return nil
-}
-
 func parseRecordJSON(data []byte) (*Record, error) {
 	var raw recordWire
-	if err := decodeJSONStrict(data, &raw); err != nil {
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, &CredentialError{Message: "invalid credential payload"}
 	}
 	if raw.SessionID == nil || raw.RefreshToken == nil || raw.AccessToken == nil || len(raw.ExpiresAt) == 0 {
@@ -90,7 +82,7 @@ func parseRecordJSON(data []byte) (*Record, error) {
 
 func parseAccessJSON(data []byte) (string, int64, error) {
 	var raw accessWire
-	if err := decodeJSONStrict(data, &raw); err != nil {
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return "", 0, &CredentialError{Message: "invalid credential payload"}
 	}
 	if raw.AccessToken == nil || len(raw.ExpiresAt) == 0 {
@@ -108,7 +100,7 @@ func parseAccessJSON(data []byte) (string, int64, error) {
 
 func parseDeviceJSON(data []byte) (string, string, error) {
 	var raw deviceWire
-	if err := decodeJSONStrict(data, &raw); err != nil {
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return "", "", &CredentialError{Message: "invalid sign-in challenge"}
 	}
 	if raw.DeviceCode == nil || raw.UserCode == nil {
