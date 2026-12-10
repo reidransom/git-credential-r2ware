@@ -3,9 +3,5 @@ description = "Run Go unit tests and static analysis"
 run = ["go test -race ./...", "go vet ./..."]
 
 [tasks.build]
-description = "Cross-compile macOS binaries into dist/"
-run = [
-  "mkdir -p dist",
-  'CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/git-credential-r2ware-darwin-arm64 .',
-  'CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/git-credential-r2ware-darwin-amd64 .',
-]
+description = "Build and verify release binaries into dist/"
+run = "bash scripts/build-release.sh"
