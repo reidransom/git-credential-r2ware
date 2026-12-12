@@ -328,3 +328,52 @@ func TestLockFailurePreventsSignOut(t *testing.T) {
 		t.Fatalf("expected malformed credential to be removed, stat error %v", err)
 	}
 }
+
+// Hold the poll response until another helper has signed out. The late
+// approval must not escape, even if Dash approved the original session.
+func TestPublishSignOutDuringPoll(t *testing.T) {
+	arrived, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/git/publish":
+			w.WriteHeader(http.StatusAccepted)
+			fmt.Fprint(w, strings.ReplaceAll(publishChallenge, "ORIGIN", "http://"+r.Host))
+		case "/auth/git/publish/poll":
+			close(arrived)
+			select {
+			case <-release:
+				fmt.Fprint(w, onceGrant)
+			case <-r.Context().Done():
+			}
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	defer resume()
+	dir := t.TempDir()
+	store := processStore(dir)
+	if err := store.Save(srv.URL, &Record{SessionID: "session", RefreshToken: "refresh", AccessToken: "access", ExpiresAt: time.Now().Add(time.Hour).Unix(), Scope: "preview"}); err != nil {
+		t.Fatal(err)
+	}
+	var out, stderr bytes.Buffer
+	cmd := helperProcessCommand(t, dir, "approve-publish", "--json", srv.URL)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(publishPlan), &out, &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-arrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("helper did not reach poll")
+	}
+	if err := helperProcessCommand(t, dir, "sign-out", srv.URL).Run(); err != nil {
+		t.Fatal(err)
+	}
+	resume()
+	if err := cmd.Wait(); err == nil || out.Len() != 0 || !strings.Contains(stderr.String(), "not signed in") {
+		t.Fatalf("expected sign-out before approval, got %v, %q, %q", err, &out, &stderr)
+	}
+}

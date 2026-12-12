@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
@@ -64,6 +65,8 @@ func (h *Helper) run(args []string) int {
 	}
 	var err error
 	switch args[0] {
+	case "approve-publish":
+		err = h.approvePublish(args[1:])
 	case "sign-out":
 		err = h.signOut(args[1:])
 	case "whoami":
@@ -329,8 +332,8 @@ func (h *Helper) deviceLogin(origin string) (*Record, error) {
 	}
 }
 
-func (h *Helper) fetchRefreshedRecord(origin string, existing *Record) (*Record, error) {
-	status, body, err := h.postJSON(origin+"/auth/git/refresh", map[string]string{
+func (h *Helper) fetchRefreshedRecord(ctx context.Context, origin string, existing *Record) (*Record, error) {
+	status, body, err := h.postJSONWithToken(ctx, origin+"/auth/git/refresh", "", map[string]string{
 		"refresh_token": existing.RefreshToken,
 	})
 	if err != nil {
@@ -346,15 +349,22 @@ func (h *Helper) fetchRefreshedRecord(origin string, existing *Record) (*Record,
 }
 
 func (h *Helper) postJSON(endpoint string, payload any) (int, []byte, error) {
+	return h.postJSONWithToken(context.Background(), endpoint, "", payload)
+}
+
+func (h *Helper) postJSONWithToken(ctx context.Context, endpoint, token string, payload any) (int, []byte, error) {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return 0, nil, &CredentialError{Message: "unable to encode Git credential request"}
 	}
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(encoded))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 	if err != nil {
 		return 0, nil, &CredentialError{Message: "unable to build Git credential request"}
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	return h.sendJSON(req)
 }
 

@@ -40,6 +40,29 @@ Sign out locally (remove the cached session from the OS keyring):
 git-credential-r2ware sign-out
 ```
 
+## Approve a live publication
+
+After the user confirms the destination and revision, a client can request
+approval using the existing Git session for that origin.
+
+```sh
+git-credential-r2ware approve-publish --json https://r2ware.dev <<'JSON'
+{"repository_path":"/git/example.git","target_branch":"main","old_oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","new_oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","target_url":"https://live.example.org"}
+JSON
+```
+
+Use full, nonzero lowercase SHA-1 or SHA-256 IDs of matching length. Equal IDs
+request deployment of the current tip. The server checks the session and plan.
+A publish session returns `{"mode":"publish"}`. A preview session requires
+browser review and returns `{"mode":"once","intent_id":"…"}` on approval.
+The intent ID applies to that publication only. The helper keeps the session
+scope unchanged and never returns a Git credential from this command.
+
+Set `R2WARE_GIT_NO_BROWSER=1` to read the review link on stderr and open it on
+another device. Keep these instructions out of logs. On cancellation, denial,
+expiry or sign-out, the command exits unsuccessfully. Request fresh approval
+before trying again.
+
 ## Build
 
 ```sh

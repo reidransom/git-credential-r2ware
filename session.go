@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"os"
@@ -74,7 +75,7 @@ func (h *Helper) saveFreshRecord(origin string, expected, next *Record) error {
 }
 
 func (h *Helper) refreshRecord(origin string, existing *Record) (*Record, error) {
-	next, err := h.fetchRefreshedRecord(origin, existing)
+	next, err := h.fetchRefreshedRecord(context.Background(), origin, existing)
 	if err != nil {
 		return nil, err
 	}
