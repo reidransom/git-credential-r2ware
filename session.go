@@ -9,7 +9,9 @@ import (
 )
 
 var (
-	errSessionLock = &CredentialError{Message: "unable to lock Git credential"}
+	errSessionLock    = &CredentialError{Message: "unable to lock Git credential"}
+	errSessionChanged = &CredentialError{Message: "Git session changed; retry"}
+	errSessionInvalid = &CredentialError{Message: "session is no longer valid; retry to sign in"}
 	// Resolve the per-user namespace once. Tests use a temporary namespace.
 	sessionLockDirectory = sync.OnceValues(userSessionLockDirectory)
 )
@@ -56,7 +58,7 @@ func (h *Helper) withSnapshot(origin string, expected *Record, apply func(curren
 		if current != nil && (expected == nil || current.SessionID != expected.SessionID ||
 			current.RefreshToken != expected.RefreshToken || current.AccessToken != expected.AccessToken ||
 			current.ExpiresAt != expected.ExpiresAt) {
-			return &CredentialError{Message: "Git session changed; retry"}
+			return errSessionChanged
 		}
 		if apply == nil {
 			return nil
@@ -90,5 +92,5 @@ func (h *Helper) invalidateSession(origin string, expected *Record) error {
 	if err != nil {
 		return err
 	}
-	return &CredentialError{Message: "session is no longer valid; retry to sign in"}
+	return errSessionInvalid
 }

@@ -84,18 +84,22 @@ type publishSession struct {
 	deadline time.Time
 }
 
-// Pin the initial session across browser waits. Only this invocation's own
-// access-token refresh can advance the snapshot. Never cache approval as scope.
 func (s *publishSession) post(ctx context.Context, suffix string, payload any) (int, []byte, error) {
+	return s.withAccess(ctx, func(token string) (int, []byte, error) {
+		return s.h.postJSONWithToken(ctx, s.origin+publishPath+suffix, token, payload)
+	})
+}
+
+// Pin the initial session across exchanges and browser waits. Only this
+// invocation's own refresh can advance the snapshot. A caller must return
+// 401 without an error only for a definite authentication rejection.
+func (s *publishSession) withAccess(ctx context.Context, send func(string) (int, []byte, error)) (int, []byte, error) {
 	h := s.h
 	if err := h.withSnapshot(s.origin, s.rec, nil); err != nil {
 		return 0, nil, err
 	}
-	send := func() (int, []byte, error) {
-		return h.postJSONWithToken(ctx, s.origin+publishPath+suffix, s.rec.AccessToken, payload)
-	}
 	if s.rec.ExpiresAt > h.now().Unix() {
-		status, body, err := send()
+		status, body, err := send(s.rec.AccessToken)
 		if err != nil || status != http.StatusUnauthorized {
 			return status, body, err
 		}
@@ -112,7 +116,7 @@ func (s *publishSession) post(ctx context.Context, suffix string, payload any) (
 		return 0, nil, err
 	}
 	s.rec = next
-	return send()
+	return send(s.rec.AccessToken)
 }
 
 func (h *Helper) requestPublish(parent context.Context, origin string, raw json.RawMessage) error {

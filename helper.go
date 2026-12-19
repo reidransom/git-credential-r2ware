@@ -67,6 +67,8 @@ func (h *Helper) run(args []string) int {
 	switch args[0] {
 	case "approve-publish":
 		err = h.approvePublish(args[1:])
+	case "task-token", "confirm-task":
+		err = h.taskExchange(args[0], args[1:])
 	case "sign-out":
 		err = h.signOut(args[1:])
 	case "whoami":
@@ -402,7 +404,11 @@ func (h *Helper) sendJSON(req *http.Request) (int, []byte, error) {
 
 func (h *Helper) httpClient() (*http.Client, error) {
 	if h.HTTPClient != nil {
-		return h.HTTPClient, nil
+		// Apply the same redirect policy to an injected TLS client without
+		// mutating a client that another caller may share.
+		client := *h.HTTPClient
+		client.CheckRedirect = rejectRedirect
+		return &client, nil
 	}
 	client, err := newDirectHTTPClient(h.getenv("R2WARE_GIT_CA_FILE"))
 	if err != nil {
@@ -432,12 +438,14 @@ func newDirectHTTPClient(caFile string) (*http.Client, error) {
 		},
 	}
 	return &http.Client{
-		Transport: transport,
-		Timeout:   defaultHTTPTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Transport:     transport,
+		Timeout:       defaultHTTPTimeout,
+		CheckRedirect: rejectRedirect,
 	}, nil
+}
+
+func rejectRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 func loadRootCAFile(path string) (*x509.CertPool, error) {
