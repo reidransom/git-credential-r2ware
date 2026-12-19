@@ -63,6 +63,51 @@ another device. Keep these instructions out of logs. On cancellation, denial,
 expiry or sign-out, the command exits unsuccessfully. Request fresh approval
 before trying again.
 
+## Task credentials for pFly
+
+The two task commands read one JSON object on stdin and require a signed-in
+session for the exact HTTPS origin. They can refresh the access token of that
+session. Neither command starts a browser or device login. A session change
+aborts the request.
+
+Call `git-credential-r2ware task-token --json https://r2ware.dev` with a
+status request to obtain up to 30 seconds of read access. Omit `upload_id`
+for an ordinary status check. Include the original UUID to inspect a specific
+deployment after a lost reply, even if the deploy grant has expired.
+
+```json
+{"task":"remote-status","repository_path":"/git/example.git","upload_id":"7ce8d243-dbad-4e16-85ba-4c0ff94527f9"}
+```
+
+For a deployment, verify the pushed revision before exchanging credentials.
+A preview uses a non-main branch, `"environment":"preview"` and no live
+URL or approval ID. A live request looks like this.
+
+```json
+{"task":"deploy","repository_path":"/git/example.git","branch":"main","revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","environment":"live","target_url":"https://live.example.org"}
+```
+
+For one-time approval, add `intent_id` from the approved review. Dash spends
+that approval when it issues the grant. A new attempt needs fresh approval,
+including after a failed build or a lost issuance response.
+
+Capture stdout privately. It contains exactly `token`, `grant_id` and
+`expires_at` (Unix seconds). A deploy grant lasts at most ten minutes and
+ends by the approval deadline. Keep the token in memory and pass it only to
+the credentialed tasks. Keep it out of builds, arguments, logs and files.
+
+After uploading, verify the checkout and remote tip again. Send
+`git-credential-r2ware confirm-task --json https://r2ware.dev` the grant
+identifier, unchanged transfer UUID and original revision details.
+
+```json
+{"grant_id":"bf185fee-3ce4-4b63-b76f-bafd4963cb0c","upload_id":"7ce8d243-dbad-4e16-85ba-4c0ff94527f9","repository_path":"/git/example.git","branch":"main","revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+```
+
+Successful confirmation exits zero with empty stdout. Only then may the
+caller finalize the upload. Never replay an uncertain exchange or confirmation.
+Check the outcome with a fresh read grant when the upload UUID is known.
+
 ## Build
 
 ```sh
