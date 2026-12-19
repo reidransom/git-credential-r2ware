@@ -69,6 +69,8 @@ func (h *Helper) run(args []string) int {
 		err = h.approvePublish(args[1:])
 	case "task-token", "confirm-task":
 		err = h.taskExchange(args[0], args[1:])
+	case "sign-in":
+		err = h.signIn(args[1:])
 	case "sign-out":
 		err = h.signOut(args[1:])
 	case "whoami":
@@ -233,30 +235,51 @@ func (h *Helper) handle(action string) error {
 	}
 }
 
-func (h *Helper) handleGet(origin string) error {
-	rec, err := h.lookupSnapshot(origin)
+// Interactive callers get a receipt only. The Git credential protocol is
+// reserved for Git itself, even when an interactive caller initiates login.
+func (h *Helper) signIn(args []string) error {
+	if len(args) != 2 || args[0] != "--json" {
+		return &CredentialError{Message: "usage: git-credential-r2ware sign-in --json <origin>"}
+	}
+	origin, err := h.commandOrigin(args[1:])
 	if err != nil {
 		return err
 	}
-	// Approval and refresh can take arbitrarily long; only their commits lock.
-	if rec == nil {
-		rec, err = h.deviceLogin(origin)
-		if err != nil {
-			return err
-		}
-		err = h.saveFreshRecord(origin, nil, rec)
-	} else if !isValidRecord(rec) {
-		return &CredentialError{Message: "invalid stored Git credential"}
-	} else if rec.ExpiresAt > h.now().Unix() {
-		return h.writeCredential(rec)
-	} else {
-		rec, err = h.refreshRecord(origin, rec)
+	if _, err := h.loginRecord(origin.url); err != nil {
+		return err
 	}
+	_, err = fmt.Fprintln(h.stdout(), `{"signed_in":true}`)
+	return err
+}
 
+func (h *Helper) handleGet(origin string) error {
+	rec, err := h.loginRecord(origin)
 	if err != nil {
 		return err
 	}
 	return h.writeCredential(rec)
+}
+
+func (h *Helper) loginRecord(origin string) (*Record, error) {
+	rec, err := h.lookupSnapshot(origin)
+	if err != nil {
+		return nil, err
+	}
+	// Approval and refresh can take arbitrarily long. Only their commits lock.
+	if rec == nil {
+		rec, err = h.deviceLogin(origin)
+		if err != nil {
+			return nil, err
+		}
+		if err = h.saveFreshRecord(origin, nil, rec); err != nil {
+			return nil, err
+		}
+	} else if !isValidRecord(rec) {
+		return nil, &CredentialError{Message: "invalid stored Git credential"}
+	} else if rec.ExpiresAt <= h.now().Unix() {
+		return h.refreshRecord(origin, rec)
+	}
+	return rec, nil
 }
 
 func (h *Helper) handleErase(origin string, fields credentialFields) error {

@@ -34,7 +34,12 @@ Clone a repository to trigger one-time browser device approval:
 git clone https://r2ware.dev/git/<site-slug>.git
 ```
 
-Sign out locally (remove the cached session from the OS keyring):
+An interactive client such as pFly can run
+`git-credential-r2ware sign-in --json https://r2ware.dev` to start the same
+sign-in flow without receiving the Git credential. On success stdout contains
+only `{"signed_in":true}`. Reserve the Git credential protocol for Git.
+
+To remove the cached session from the OS keyring, sign out locally.
 
 ```sh
 git-credential-r2ware sign-out
