@@ -77,7 +77,7 @@ func exerciseSecretService(t *testing.T) {
 	const origin = "https://example.invalid"
 	const other = "https://example.invalid:8443"
 	store := newDefaultStore(os.Getenv)
-	a := Record{SessionID: "test-session", RefreshToken: "test-refresh", AccessToken: "test-access", ExpiresAt: 1800000000}
+	a := Record{SessionID: "test-session", RefreshToken: "test-refresh", AccessToken: "test-access", HostingToken: testHostingToken, ExpiresAt: 1800000000}
 	b := a
 	b.AccessToken = "test-other"
 	wantFailure := func(t *testing.T, err error) {

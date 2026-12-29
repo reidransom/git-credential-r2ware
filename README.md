@@ -39,6 +39,19 @@ An interactive client such as pFly can run
 sign-in flow without receiving the Git credential. On success stdout contains
 only `{"signed_in":true}`. Reserve the Git credential protocol for Git.
 
+Sign-in is for one account. After upgrading from a scoped session, sign in
+again in the browser. The helper never refreshes an old session into hosting
+access. Use `git-credential-r2ware whoami [--json] [origin]` to verify the
+account's origin, name and email without printing credentials.
+
+The private pFly command `git-credential-r2ware hosting-token <origin>`
+verifies the account and refreshes expired credentials without prompting.
+It requires the exact Dash origin. Signed-out or legacy sessions exit with
+`r2ware: not signed in` on stderr. Capture stdout privately: it contains
+`origin`, `name`, `email`, `token` and `expires_at` (Unix seconds). Only use
+the token for Dash hosting requests and the trusted Takeoff client. Never
+pass it to Git, website tasks, builds, arguments, logs or files.
+
 To remove the cached session from the OS keyring, sign out locally.
 
 ```sh

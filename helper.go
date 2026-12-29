@@ -75,6 +75,8 @@ func (h *Helper) run(args []string) int {
 		err = h.signOut(args[1:])
 	case "whoami":
 		err = h.whoami(args[1:])
+	case "hosting-token":
+		err = h.hostingToken(args[1:])
 	case "get", "store", "erase":
 		if len(args) != 1 {
 			return 0
@@ -135,14 +137,15 @@ func (h *Helper) whoami(args []string) error {
 	if err != nil {
 		return err
 	}
-	live, err := h.verifiedIdentity(origin.url)
+	rec, err := h.verifiedIdentity(origin.url)
 	if err != nil {
 		return err
 	}
+	live := WhoamiResult{Origin: origin.url, Name: rec.Name, Email: rec.Email}
 	if jsonOutput {
 		err = json.NewEncoder(h.stdout()).Encode(live)
 	} else {
-		_, err = fmt.Fprintf(h.stdout(), "Origin: %s\nName: %s\nEmail: %s\nScope: %s\n", live.Origin, live.Name, live.Email, live.Scope)
+		_, err = fmt.Fprintf(h.stdout(), "Origin: %s\nName: %s\nEmail: %s\n", live.Origin, live.Name, live.Email)
 	}
 	if err != nil {
 		return &CredentialError{Message: "unable to write Git credential output"}
@@ -150,13 +153,42 @@ func (h *Helper) whoami(args []string) error {
 	return nil
 }
 
-func (h *Helper) verifiedIdentity(origin string) (*WhoamiResult, error) {
+// Private pFly response. Never default to another origin or start a login.
+func (h *Helper) hostingToken(args []string) error {
+	if len(args) != 1 {
+		return &CredentialError{Message: "usage: git-credential-r2ware hosting-token <origin>"}
+	}
+	origin, err := parseOrigin(args[0], false)
+	if err != nil {
+		return err
+	}
+	rec, err := h.verifiedIdentity(origin.url)
+	if errors.Is(err, errSessionInvalid) {
+		return errSignedOut
+	}
+	if err != nil {
+		return err
+	}
+	if rec.ExpiresAt <= h.now().Unix() {
+		return &CredentialError{Message: "server returned an expired credential"}
+	}
+	return json.NewEncoder(h.stdout()).Encode(struct {
+		WhoamiResult
+		Token     string `json:"token"`
+		ExpiresAt int64  `json:"expires_at"`
+	}{
+		WhoamiResult: WhoamiResult{Origin: origin.url, Name: rec.Name, Email: rec.Email},
+		Token: rec.HostingToken, ExpiresAt: rec.ExpiresAt,
+	})
+}
+
+func (h *Helper) verifiedIdentity(origin string) (*Record, error) {
 	rec, err := h.lookupSnapshot(origin)
 	if err != nil {
 		return nil, err
 	}
-	if rec == nil {
-		return nil, &CredentialError{Message: "not signed in"}
+	if rec == nil || isLegacyRecord(rec) {
+		return nil, errSignedOut
 	}
 	if !isValidRecord(rec) {
 		return nil, &CredentialError{Message: "invalid stored Git credential"}
@@ -188,18 +220,26 @@ func (h *Helper) verifiedIdentity(origin string) (*WhoamiResult, error) {
 			if err != nil {
 				return nil, err
 			}
+			if rec.Email != "" && rec.Email != live.Email {
+				return nil, errSessionChanged
+			}
+			for _, secret := range []string{rec.AccessToken, rec.HostingToken, rec.RefreshToken, rec.SessionID} {
+				if strings.Contains(live.Name, secret) || strings.Contains(live.Email, secret) {
+					return nil, &CredentialError{Message: "invalid Git account identity"}
+				}
+			}
 			err = h.withSnapshot(origin, rec, func(current *Record) error {
-				if current.Name == live.Name && current.Email == live.Email && current.Scope == live.Scope {
+				if current.Name == live.Name && current.Email == live.Email {
 					return nil
 				}
-				next := *current
-				next.Name, next.Email, next.Scope = live.Name, live.Email, live.Scope
-				return h.Store.Save(origin, &next)
+				current.Name, current.Email = live.Name, live.Email
+				return h.Store.Save(origin, current)
 			})
 			if err != nil {
 				return nil, err
 			}
-			return live, nil
+			rec.Name, rec.Email = live.Name, live.Email
+			return rec, nil
 		default:
 			return nil, &CredentialError{Message: "unable to verify Git account"}
 		}
@@ -266,14 +306,15 @@ func (h *Helper) loginRecord(origin string) (*Record, error) {
 		return nil, err
 	}
 	// Approval and refresh can take arbitrarily long. Only their commits lock.
-	if rec == nil {
-		rec, err = h.deviceLogin(origin)
+	if rec == nil || isLegacyRecord(rec) {
+		next, err := h.deviceLogin(origin)
 		if err != nil {
 			return nil, err
 		}
-		if err = h.saveFreshRecord(origin, nil, rec); err != nil {
+		if err := h.saveFreshRecord(origin, rec, next); err != nil {
 			return nil, err
 		}
+		return next, nil
 	} else if !isValidRecord(rec) {
 		return nil, &CredentialError{Message: "invalid stored Git credential"}
 	} else if rec.ExpiresAt <= h.now().Unix() {

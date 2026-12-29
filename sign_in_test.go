@@ -13,7 +13,7 @@ import (
 
 func TestSignInNeverWritesGitCredentials(t *testing.T) {
 	store := newMemoryStore()
-	rec := Record{SessionID: "synthetic-session", RefreshToken: "refresh-secret", AccessToken: "access-secret", ExpiresAt: time.Now().Unix() + 300}
+	rec := Record{SessionID: "synthetic-session", RefreshToken: "refresh-secret", AccessToken: "access-secret", HostingToken: testHostingToken, ExpiresAt: time.Now().Unix() + 300}
 	var calls atomic.Int32
 	service := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -34,7 +34,7 @@ func TestSignInNeverWritesGitCredentials(t *testing.T) {
 		if h.run([]string{"sign-in", "--json", service.URL}) != 0 || out.String() != "{\"signed_in\":true}\n" {
 			t.Fatal("missing or unexpected sign-in acknowledgement")
 		}
-		for _, secret := range []string{rec.SessionID, rec.RefreshToken, rec.AccessToken, "private-device-code"} {
+		for _, secret := range []string{rec.SessionID, rec.RefreshToken, rec.AccessToken, rec.HostingToken, "private-device-code"} {
 			if strings.Contains(diag.String(), secret) {
 				t.Fatal("credential in diagnostics")
 			}

@@ -27,7 +27,7 @@ const (
 
 	cliGrant     = `{"token":"task-secret","grant_id":"` + cliGrantID + `","expires_at":1800000600}`
 	cliReadGrant = `{"token":"read-secret","grant_id":"698bb056-83c5-4715-acaa-f332a1ea5746","expires_at":1800000030}`
-	cliRefresh   = `{"access_token":"new-secret","expires_at":1800000300,"scope":"publish"}`
+	cliRefresh   = `{"access_token":"new-secret","expires_at":1800000300,"hosting_token":"` + freshHostingToken + `"}`
 	cliUnauth    = `{"error":"unauthorized"}`
 	cliUnknown   = "task exchange outcome unknown"
 	cliDenied    = "task exchange denied"
@@ -106,7 +106,7 @@ func taskFixtureWithStore(t *testing.T, store *memoryStore, posts ...taskPost) (
 	}
 	store.records[srv.URL] = &Record{
 		SessionID: "session-secret", AccessToken: "access-secret", RefreshToken: "refresh-secret",
-		ExpiresAt: 1800000300, Scope: "preview",
+		ExpiresAt: 1800000300, HostingToken: testHostingToken,
 	}
 	h := &Helper{
 		Store: store, Browser: &mockBrowser{}, Now: func() time.Time { return time.Unix(1800000000, 0) },
@@ -141,21 +141,20 @@ func (c taskCommand) run(t *testing.T, h *Helper, origin, wantErr string) {
 
 func TestTaskCommands(t *testing.T) {
 	for _, tc := range []struct {
-		name, scope string
-		cmd         taskCommand
+		name string
+		cmd  taskCommand
 	}{
-		{"status", "preview", taskCommand{"task-token", cliTokenPath, cliStatus, 200, cliReadGrant}},
-		{"inspection", "publish", inspectTask},
-		{"preview", "preview", taskCommand{"task-token", cliTokenPath, cliPreview, 200, cliGrant}},
-		{"live", "publish", taskCommand{"task-token", cliTokenPath, cliLiveFields + "}", 200, cliGrant}},
-		{"one-time", "preview", oneTimeTask},
-		{"confirmation", "preview", confirmTask},
+		{"status", taskCommand{"task-token", cliTokenPath, cliStatus, 200, cliReadGrant}},
+		{"inspection", inspectTask},
+		{"preview", taskCommand{"task-token", cliTokenPath, cliPreview, 200, cliGrant}},
+		{"live", taskCommand{"task-token", cliTokenPath, cliLiveFields + "}", 200, cliGrant}},
+		{"one-time", oneTimeTask},
+		{"confirmation", confirmTask},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := tc.cmd
 			h, origin := taskFixture(t, taskPost{c.path, c.input, cliAccess, cliReply(c.status, c.output)})
 			store := h.Store.(*memoryStore)
-			store.records[origin].Scope = tc.scope
 			c.run(t, h, origin, "")
 			if store.saveCalls != 0 || store.deleteCalls != 0 {
 				t.Fatal("task exchange changed the Git credential")
@@ -204,7 +203,7 @@ func TestTaskRefresh(t *testing.T) {
 				c.run(t, h, origin, tc.wantErr)
 				rec := store.records[origin]
 				if store.saveCalls != 1 || rec == nil || rec.AccessToken != "new-secret" || rec.SessionID != "session-secret" ||
-					rec.RefreshToken != "refresh-secret" || rec.Scope != "preview" {
+					rec.RefreshToken != "refresh-secret" || rec.HostingToken != freshHostingToken {
 					t.Fatal("refresh did not preserve the original Git session")
 				}
 			})

@@ -14,11 +14,11 @@ func marshalWindowsBlob(rec *Record) ([]byte, error) {
 		if len(blob) <= maxWindowsCredentialBlob {
 			return blob, nil
 		}
-		if rec.Name == "" && rec.Email == "" && rec.Scope == "" {
+		if rec.Name == "" && rec.Email == "" {
 			return nil, &CredentialError{Message: "credential is too large for Windows Credential Manager"}
 		}
 		core := *rec
-		core.Name, core.Email, core.Scope = "", "", ""
+		core.Name, core.Email = "", ""
 		rec = &core
 	}
 }

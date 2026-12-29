@@ -38,8 +38,8 @@ func TestWindowsCredentialManager(t *testing.T) {
 	}
 
 	check(first, nil)
-	a := &Record{SessionID: "session-a", RefreshToken: "refresh-a", AccessToken: "access-a", ExpiresAt: 1800000000}
-	b := &Record{SessionID: "session-b", RefreshToken: "refresh-b", AccessToken: "access-b", ExpiresAt: 1800000001}
+	a := &Record{SessionID: "session-a", RefreshToken: "refresh-a", AccessToken: "access-a", HostingToken: testHostingToken, ExpiresAt: 1800000000}
+	b := &Record{SessionID: "session-b", RefreshToken: "refresh-b", AccessToken: "access-b", HostingToken: freshHostingToken, ExpiresAt: 1800000001}
 	save(first, a)
 	save(second, b)
 	check(first, a)

@@ -111,7 +111,6 @@ func (s *publishSession) withAccess(ctx context.Context, send func(string) (int,
 	if err != nil {
 		return 0, nil, err
 	}
-	next.Scope = s.rec.Scope
 	if err := h.saveFreshRecord(s.origin, s.rec, next); err != nil {
 		return 0, nil, err
 	}

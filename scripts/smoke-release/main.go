@@ -76,6 +76,7 @@ func serveRelease(dist string) (*fixture, error) {
 	mux.HandleFunc("POST /auth/git/token", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, map[string]any{
 			"session_id": "sess_test", "refresh_token": "gitr_test",
+			"hosting_token": "host_" + strings.Repeat("x", 43),
 			"access_token": fmt.Sprintf("gitat_test%d", f.sessions.Add(1)), "expires_at": time.Now().Add(10 * time.Minute).Unix(),
 		})
 	})

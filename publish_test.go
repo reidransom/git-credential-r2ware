@@ -66,7 +66,7 @@ func publishFixture(t *testing.T, plan string, steps ...publishStep) (*Helper, s
 	}))
 	now := time.Unix(1800000000, 0)
 	store := newMemoryStore()
-	store.records[srv.URL] = &Record{AccessToken: "access-secret", RefreshToken: "refresh-secret", SessionID: "session-secret", ExpiresAt: now.Unix() + 900, Scope: "preview"}
+	store.records[srv.URL] = &Record{AccessToken: "access-secret", RefreshToken: "refresh-secret", SessionID: "session-secret", ExpiresAt: now.Unix() + 900, HostingToken: testHostingToken}
 	var out, stderr bytes.Buffer
 	h := &Helper{Store: store, Browser: &mockBrowser{}, Getenv: envMap(nil), Stdin: strings.NewReader(plan), Stdout: &out, Stderr: &stderr,
 		Now: func() time.Time { return now }, Sleep: func(d time.Duration) { now = now.Add(d) }}
@@ -91,16 +91,10 @@ func runPublish(t *testing.T, h *Helper, origin, want string) {
 }
 
 func TestPublishGrants(t *testing.T) {
-	for _, scope := range []string{"preview", "publish"} {
-		t.Run(scope, func(t *testing.T) {
-			h, origin := publishFixture(t, publishPlan, publishStep{"", 200, publishGrant})
-			store := h.Store.(*memoryStore)
-			store.records[origin].Scope = scope
-			runPublish(t, h, origin, publishGrant+"\n")
-			if len(h.Browser.(*mockBrowser).opened) != 0 || h.Stderr.(*bytes.Buffer).Len() != 0 || store.saveCalls != 0 {
-				t.Fatal("live grant should depend only on the server decision and leave no side effects")
-			}
-		})
+	h, origin := publishFixture(t, publishPlan, publishStep{"", 200, publishGrant})
+	runPublish(t, h, origin, publishGrant+"\n")
+	if len(h.Browser.(*mockBrowser).opened) != 0 || h.Stderr.(*bytes.Buffer).Len() != 0 || h.Store.(*memoryStore).saveCalls != 0 {
+		t.Fatal("live grant should depend only on the server decision and leave no side effects")
 	}
 	for _, headless := range []bool{false, true} {
 		t.Run(fmt.Sprintf("headless=%t", headless), func(t *testing.T) {
@@ -130,7 +124,7 @@ func TestPublishGrants(t *testing.T) {
 				t.Fatal("wrong browser destination")
 			}
 			store := h.Store.(*memoryStore)
-			if store.saveCalls != 0 || store.records[origin].Scope != "preview" || h.now().Sub(start) != 12*time.Second {
+			if store.saveCalls != 0 || h.now().Sub(start) != 12*time.Second {
 				t.Fatal("unexpected cache change or poll delay")
 			}
 		})
@@ -138,7 +132,7 @@ func TestPublishGrants(t *testing.T) {
 }
 
 func TestPublishRefresh(t *testing.T) {
-	refresh := publishStep{"/refresh", 200, `{"access_token":"new-secret","expires_at":1800000900,"scope":"publish"}`}
+	refresh := publishStep{"/refresh", 200, `{"access_token":"new-secret","expires_at":1800000900,"hosting_token":"` + freshHostingToken + `"}`}
 	start := publishStep{"", 202, publishChallenge}
 	grant := publishStep{"/poll", 200, onceGrant}
 	for _, tc := range []struct {
@@ -156,7 +150,7 @@ func TestPublishRefresh(t *testing.T) {
 			store.records[origin].ExpiresAt = tc.expiry
 			runPublish(t, h, origin, onceGrant+"\n")
 			rec := store.records[origin]
-			if store.saveCalls != 1 || rec.AccessToken != "new-secret" || rec.Scope != "preview" || rec.SessionID != "session-secret" {
+			if store.saveCalls != 1 || rec.AccessToken != "new-secret" || rec.HostingToken != freshHostingToken || rec.SessionID != "session-secret" {
 				t.Fatal("unexpected session mutation")
 			}
 		})

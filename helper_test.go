@@ -19,6 +19,11 @@ import (
 	"time"
 )
 
+const (
+	testHostingToken  = "host_0123456789012345678901234567890123456789_-a"
+	freshHostingToken = "host_0123456789012345678901234567890123456789_-b"
+)
+
 type memoryStore struct {
 	mu          sync.Mutex
 	records     map[string]*Record
@@ -133,6 +138,7 @@ func TestGetDeviceFlowSuccess(t *testing.T) {
 				"session_id":    "sess_abc123",
 				"refresh_token": "gitr_refresh123",
 				"access_token":  "gitat_access123",
+				"hosting_token": testHostingToken,
 				"expires_at":    now.Add(5 * time.Minute).Unix(),
 			})
 		default:
@@ -178,7 +184,7 @@ func TestGetDeviceFlowSuccess(t *testing.T) {
 	if !strings.Contains(stderr.String(), wantApprovalURL) {
 		t.Fatalf("stderr missing approval URL: %q", stderr.String())
 	}
-	if strings.Contains(stderr.String(), "gitd_device123") || strings.Contains(stderr.String(), "gitr_refresh123") || strings.Contains(stderr.String(), "gitat_access123") {
+	if strings.Contains(stderr.String(), "gitd_device123") || strings.Contains(stderr.String(), "gitr_refresh123") || strings.Contains(stderr.String(), "gitat_access123") || strings.Contains(stderr.String(), testHostingToken) {
 		t.Fatalf("stderr leaked secret token: %q", stderr.String())
 	}
 
@@ -191,18 +197,18 @@ func TestGetDeviceFlowSuccess(t *testing.T) {
 	if err != nil || saved == nil {
 		t.Fatalf("expected stored record for %s, got rec=%v err=%v", srv.URL, saved, err)
 	}
-	if saved.SessionID != "sess_abc123" || saved.RefreshToken != "gitr_refresh123" || saved.AccessToken != "gitat_access123" {
+	if saved.SessionID != "sess_abc123" || saved.RefreshToken != "gitr_refresh123" || saved.AccessToken != "gitat_access123" || saved.HostingToken != testHostingToken {
 		t.Fatalf("unexpected saved record: %+v", saved)
 	}
 }
 
 func TestGitSessionLifecycle(t *testing.T) {
-	for _, scopes := range [][2]string{{"preview", "publish"}, {"publish", "preview"}} {
-		t.Run(scopes[0], func(t *testing.T) {
+	for _, initial := range []string{"new", "legacy"} {
+		t.Run(initial, func(t *testing.T) {
 			granted := Record{SessionID: "session", RefreshToken: "refresh", AccessToken: "access", ExpiresAt: 200,
-				Name: "Lee", Email: "lee@example.com", Scope: scopes[0]}
+				Name: "Lee", Email: "lee@example.com", HostingToken: testHostingToken}
 			updated := granted
-			updated.Name, updated.Email, updated.Scope = "Lee Smith", "smith@example.com", scopes[1]
+			updated.Name = "Lee Smith"
 			identities := []Record{granted, updated}
 			var gets atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -219,7 +225,7 @@ func TestGitSessionLifecycle(t *testing.T) {
 						return
 					}
 					id := identities[i]
-					fmt.Fprintf(w, `{"name":%q,"email":%q,"scope":%q}`, id.Name, id.Email, id.Scope)
+					fmt.Fprintf(w, `{"name":%q,"email":%q}`, id.Name, id.Email)
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 					http.NotFound(w, r)
@@ -228,11 +234,14 @@ func TestGitSessionLifecycle(t *testing.T) {
 			defer srv.Close()
 			scheme, host := serverProtocolHost(t, srv.URL)
 			store := newMemoryStore()
+			if initial == "legacy" {
+				store.records[srv.URL] = &Record{SessionID: "old", RefreshToken: "old-refresh", AccessToken: "old-access", ExpiresAt: 200}
+			}
 			var out, diag bytes.Buffer
 			h := Helper{
 				Store: store, Browser: &mockBrowser{}, Getenv: envMap(nil),
-				Now:   func() time.Time { return time.Unix(100, 0) },
-				Stdin: strings.NewReader(fmt.Sprintf("protocol=%s\nhost=%s\n\n", scheme, host)),
+				Now:    func() time.Time { return time.Unix(100, 0) },
+				Stdin:  strings.NewReader(fmt.Sprintf("protocol=%s\nhost=%s\n\n", scheme, host)),
 				Stdout: &out, Stderr: &diag,
 			}
 			run := func(args ...string) int {
@@ -252,7 +261,7 @@ func TestGitSessionLifecycle(t *testing.T) {
 			requireCached(granted)
 			for _, id := range identities {
 				var got WhoamiResult
-				want := WhoamiResult{Origin: srv.URL, Name: id.Name, Email: id.Email, Scope: id.Scope}
+				want := WhoamiResult{Origin: srv.URL, Name: id.Name, Email: id.Email}
 				if code := run("whoami", "--json", srv.URL); code != 0 || diag.Len() != 0 || json.Unmarshal(out.Bytes(), &got) != nil || got != want {
 					t.Fatalf("whoami: exit %d, stdout %q, stderr %q; want %+v", code, &out, &diag, want)
 				}
@@ -286,6 +295,7 @@ func TestGetDeviceFlowNoBrowserEnv(t *testing.T) {
 				"session_id":    "sess_nb",
 				"refresh_token": "gitr_nb",
 				"access_token":  "gitat_nb",
+				"hosting_token": testHostingToken,
 				"expires_at":    now.Add(5 * time.Minute).Unix(),
 			})
 		}
@@ -380,6 +390,7 @@ func TestGetReturnsCachedUnexpiredTokenWithoutNetwork(t *testing.T) {
 		SessionID:    "sess_cached",
 		RefreshToken: "gitr_cached",
 		AccessToken:  "gitat_cached",
+		HostingToken: testHostingToken,
 		ExpiresAt:    exp,
 	})
 	store.saveCalls = 0
@@ -427,10 +438,10 @@ func TestGetRefreshesExpiredAccessToken(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token": "gitat_fresh",
-			"expires_at":   newExp,
-			"name":         "Renée",
-			"scope":        "publish",
+			"access_token":  "gitat_fresh",
+			"expires_at":    newExp,
+			"name":          "Renée",
+			"hosting_token": freshHostingToken,
 		})
 	}))
 	defer srv.Close()
@@ -444,7 +455,7 @@ func TestGetRefreshesExpiredAccessToken(t *testing.T) {
 		ExpiresAt:    now.Add(-1 * time.Second).Unix(),
 		Name:         "Old Name",
 		Email:        "retained@example.com",
-		Scope:        "preview",
+		HostingToken: testHostingToken,
 	})
 
 	var stdout, stderr bytes.Buffer
@@ -472,7 +483,7 @@ func TestGetRefreshesExpiredAccessToken(t *testing.T) {
 	if updated.SessionID != "sess_keepme" || updated.RefreshToken != "gitr_keepme" {
 		t.Fatalf("refresh must preserve session_id and refresh_token, got %+v", updated)
 	}
-	if updated.Name != "Renée" || updated.Email != "retained@example.com" || updated.Scope != "publish" {
+	if updated.Name != "Renée" || updated.Email != "retained@example.com" || updated.HostingToken != freshHostingToken {
 		t.Fatal("refresh must update supplied metadata and retain omitted fields")
 	}
 }
@@ -491,6 +502,7 @@ func TestGetRevokedRefreshClearsKeyringWithoutLeakingSecrets(t *testing.T) {
 		SessionID:    "sess_revoked",
 		RefreshToken: "gitr_SECRET_REFRESH",
 		AccessToken:  "gitat_SECRET_ACCESS",
+		HostingToken: testHostingToken,
 		ExpiresAt:    now.Add(-10 * time.Second).Unix(),
 	})
 
@@ -722,7 +734,7 @@ func (serve whoamiTransport) RoundTrip(req *http.Request) (*http.Response, error
 const whoamiOrigin = "https://r2ware.dev"
 
 func whoamiTestRecord() Record {
-	return Record{SessionID: "sess_PRIVATE", RefreshToken: "gitr_PRIVATE", AccessToken: "gitat_PRIVATE", ExpiresAt: 200}
+	return Record{SessionID: "sess_PRIVATE", RefreshToken: "gitr_PRIVATE", AccessToken: "gitat_PRIVATE", HostingToken: testHostingToken, ExpiresAt: 200}
 }
 
 func runWhoami(t *testing.T, h Helper, serve http.HandlerFunc, args ...string) (int, string, string) {
@@ -744,7 +756,7 @@ func runWhoami(t *testing.T, h Helper, serve http.HandlerFunc, args ...string) (
 	if len(browser.opened) != 0 {
 		t.Fatal("whoami launched a browser")
 	}
-	for _, secret := range []string{"sess_PRIVATE", "gitr_PRIVATE", "gitat_PRIVATE", "gitat_FRESH", "PRIVATE_BODY"} {
+	for _, secret := range []string{"sess_PRIVATE", "gitr_PRIVATE", "gitat_PRIVATE", "gitat_FRESH", testHostingToken, freshHostingToken, "PRIVATE_BODY"} {
 		if strings.Contains(out.String(), secret) || strings.Contains(diag.String(), secret) {
 			t.Fatal("whoami printed secret data")
 		}
@@ -768,7 +780,7 @@ func TestWhoamiLiveIdentity(t *testing.T) {
 			store := newMemoryStore()
 			before := whoamiTestRecord()
 			want := before
-			want.Name, want.Email, want.Scope = "Renée", "renee@example.com", "publish"
+			want.Name, want.Email = "Renée", "renee@example.com"
 			if tc.cached {
 				before = want
 			}
@@ -780,7 +792,7 @@ func TestWhoamiLiveIdentity(t *testing.T) {
 					r.Header.Get("Accept") != "application/json" || r.Header.Get("Authorization") != "Bearer "+before.AccessToken {
 					t.Fatal("incorrect identity request")
 				}
-				fmt.Fprint(w, `{"origin":"https://wrong.example","name":"Renée","email":"renee@example.com","scope":"publish","session_id":"sess_PRIVATE"}`)
+				fmt.Fprint(w, `{"origin":"https://wrong.example","name":"Renée","email":"renee@example.com","session_id":"sess_PRIVATE"}`)
 			}, tc.args...)
 			if code != 0 || diag != "" || gets != 1 || *store.records[tc.origin] != want {
 				t.Fatalf("whoami exit %d, stderr %q, GETs %d, identity cached = %t", code, diag, gets, *store.records[tc.origin] == want)
@@ -791,10 +803,10 @@ func TestWhoamiLiveIdentity(t *testing.T) {
 			if tc.json {
 				var fields map[string]string
 				if strings.Count(out, "\n") != 1 || !strings.HasSuffix(out, "\n") || json.Unmarshal([]byte(out), &fields) != nil ||
-					len(fields) != 4 || fields["origin"] != tc.origin || fields["name"] != want.Name || fields["email"] != want.Email || fields["scope"] != want.Scope {
+					len(fields) != 3 || fields["origin"] != tc.origin || fields["name"] != want.Name || fields["email"] != want.Email {
 					t.Fatalf("unexpected JSON output: %q", out)
 				}
-			} else if wantOut := "Origin: " + tc.origin + "\nName: Renée\nEmail: renee@example.com\nScope: publish\n"; out != wantOut {
+			} else if wantOut := "Origin: " + tc.origin + "\nName: Renée\nEmail: renee@example.com\n"; out != wantOut {
 				t.Fatalf("unexpected human output: %q", out)
 			}
 		})
@@ -867,7 +879,7 @@ func TestWhoamiRefresh(t *testing.T) {
 						} else if outcome == "expired in transit" {
 							expiry = now - 1
 						}
-						fmt.Fprintf(w, `{"access_token":"gitat_FRESH","expires_at":%d}`, expiry)
+						fmt.Fprintf(w, `{"access_token":"gitat_FRESH","hosting_token":%q,"expires_at":%d}`, freshHostingToken, expiry)
 					case "/auth/git/whoami":
 						switch r.Header.Get("Authorization") {
 						case "Bearer " + rec.AccessToken:
@@ -881,7 +893,7 @@ func TestWhoamiRefresh(t *testing.T) {
 							if outcome == "terminal GET 401" {
 								http.Error(w, "PRIVATE_BODY", http.StatusUnauthorized)
 							} else {
-								fmt.Fprint(w, `{"name":"A","email":"a@example.com","scope":"preview"}`)
+								fmt.Fprint(w, `{"name":"A","email":"a@example.com"}`)
 							}
 						default:
 							t.Fatal("incorrect bearer token")
@@ -899,7 +911,7 @@ func TestWhoamiRefresh(t *testing.T) {
 				case "verified":
 					wantRequests += " fresh"
 					saved := store.records[whoamiOrigin]
-					if code != 0 || out != "Origin: "+whoamiOrigin+"\nName: A\nEmail: a@example.com\nScope: preview\n" || saved == nil || saved.AccessToken != "gitat_FRESH" || saved.Scope != "preview" {
+					if code != 0 || out != "Origin: "+whoamiOrigin+"\nName: A\nEmail: a@example.com\n" || saved == nil || saved.AccessToken != "gitat_FRESH" || saved.HostingToken != freshHostingToken {
 						t.Fatal("refreshed session was not verified and cached")
 					}
 				case "refresh 401", "terminal GET 401":
@@ -930,16 +942,18 @@ func TestWhoamiRejectsUnverifiedIdentity(t *testing.T) {
 			name, body, diagnostic string
 			status                 int
 		}{
-			{"escape", `{"name":"\u001b[0m","email":"a@example.com","scope":"preview"}`, "invalid Git account identity", 200},
-			{"backspace", `{"name":"A","email":"a\b@example.com","scope":"preview"}`, "invalid Git account identity", 200},
-			{"missing scope", `{"name":"A","email":"a@example.com"}`, "invalid Git account identity", 200},
+			{"escape", `{"name":"\u001b[0m","email":"a@example.com"}`, "invalid Git account identity", 200},
+			{"backspace", `{"name":"A","email":"a\b@example.com"}`, "invalid Git account identity", 200},
+			{"missing email", `{"name":"A"}`, "invalid Git account identity", 200},
+			{"account change", `{"name":"A","email":"a@example.com"}`, errSessionChanged.Message, 200},
+			{"reflected token", `{"name":"` + testHostingToken + `","email":"cached@example.com"}`, "invalid Git account identity", 200},
 			{"unavailable", "PRIVATE_BODY", "unable to verify Git account", 404},
 			{"oversized", strings.Repeat("x", maxResponseBytes+1), "Git authentication response too large", 200},
 		} {
 			t.Run(strings.Join(args, "")+"/"+tc.name, func(t *testing.T) {
 				store := newMemoryStore()
 				rec := whoamiTestRecord()
-				rec.Name, rec.Email, rec.Scope = "Cached", "cached@example.com", "publish"
+				rec.Name, rec.Email = "Cached", "cached@example.com"
 				store.records[whoamiOrigin] = &rec
 				code, out, diag := runWhoami(t, Helper{Store: store}, func(w http.ResponseWriter, r *http.Request) {
 					w.WriteHeader(tc.status)
@@ -958,7 +972,7 @@ func TestWhoamiRechecksSessionBeforeAcceptingOrRefreshing(t *testing.T) {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			store := newMemoryStore()
 			rec := whoamiTestRecord()
-			rec.Name, rec.Email, rec.Scope = "A", "a@example.com", "publish"
+			rec.Name, rec.Email = "A", "a@example.com"
 			store.records[whoamiOrigin] = &rec
 			code, out, diag := runWhoami(t, Helper{Store: store}, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/auth/git/whoami" {
@@ -966,7 +980,7 @@ func TestWhoamiRechecksSessionBeforeAcceptingOrRefreshing(t *testing.T) {
 				}
 				delete(store.records, whoamiOrigin)
 				w.WriteHeader(status)
-				fmt.Fprint(w, `{"name":"A","email":"a@example.com","scope":"publish"}`)
+				fmt.Fprint(w, `{"name":"A","email":"a@example.com"}`)
 			}, "--json")
 			if code != 1 || out != "" || diag != "r2ware: not signed in\n" || store.saveCalls != 0 || store.deleteCalls != 0 {
 				t.Fatalf("exit %d, stdout %q, stderr %q, saves %d, deletes %d", code, out, diag, store.saveCalls, store.deleteCalls)
@@ -1003,6 +1017,7 @@ func TestOriginHostUsernameFilteringAndRejections(t *testing.T) {
 			SessionID:    "sess_pin",
 			RefreshToken: "gitr_pin",
 			AccessToken:  "gitat_pin",
+			HostingToken: testHostingToken,
 			ExpiresAt:    exp,
 		})
 
@@ -1133,6 +1148,7 @@ func TestOriginHostUsernameFilteringAndRejections(t *testing.T) {
 				SessionID:    "sess_lo",
 				RefreshToken: "gitr_lo",
 				AccessToken:  "gitat_lo",
+				HostingToken: testHostingToken,
 				ExpiresAt:    exp,
 			})
 			var stdout, stderr bytes.Buffer
@@ -1197,6 +1213,7 @@ func TestHTTPClientDoesNotFollowRedirectsAndScrubsErrors(t *testing.T) {
 	_ = store.Save(srv.URL, &Record{
 		SessionID:    "sess_redir",
 		RefreshToken: "gitr_SECRET_REDIR",
+		HostingToken: testHostingToken,
 		AccessToken:  "gitat_old",
 		ExpiresAt:    now.Add(-5 * time.Second).Unix(),
 	})
@@ -1260,8 +1277,9 @@ func TestCustomCAFileSupportsLocalTLS(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token": "gitat_tls_ok",
-			"expires_at":   newExp,
+			"access_token":  "gitat_tls_ok",
+			"hosting_token": freshHostingToken,
+			"expires_at":    newExp,
 		})
 	}))
 	defer srv.Close()
@@ -1280,6 +1298,7 @@ func TestCustomCAFileSupportsLocalTLS(t *testing.T) {
 	_ = store.Save(srv.URL, &Record{
 		SessionID:    "sess_tls",
 		RefreshToken: "gitr_tls",
+		HostingToken: testHostingToken,
 		AccessToken:  "gitat_old",
 		ExpiresAt:    now.Add(-5 * time.Second).Unix(),
 	})
@@ -1332,30 +1351,29 @@ func TestIdentityWireParsing(t *testing.T) {
 		return b
 	}
 	legacy := encode(base)
-	if got, err := parseRecordJSON(legacy); err != nil || !isValidRecord(got) || *got != core {
-		t.Fatalf("legacy record: got %v, error %v", got, err)
+	if got, err := parseRecordJSON(legacy); err != nil || isValidRecord(got) || !isLegacyRecord(got) || *got != core {
+		t.Fatal("legacy record must be replaceable but unusable")
 	}
-	if got, err := parseAccessJSON(legacy, &core); err != nil || got == nil || *got != core {
-		t.Fatalf("legacy refresh: got %v, error %v", got, err)
+	core.HostingToken = testHostingToken
+	if _, err := parseAccessJSON(legacy, &core); err == nil {
+		t.Fatal("accepted a Git-only refresh")
 	}
+	base["hosting_token"] = testHostingToken
 	base["name"], base["email"] = "Renée 山田", "r@example.com"
-	for _, scope := range []string{"preview", "publish"} {
-		base["scope"] = scope
-		data := encode(base)
-		want := core
-		want.Name, want.Email, want.Scope = "Renée 山田", "r@example.com", scope
-		if got, err := parseRecordJSON(data); err != nil || got == nil || *got != want {
-			t.Fatalf("enriched record: got %v, error %v", got, err)
-		}
-		if got, err := parseAccessJSON(data, &core); err != nil || got == nil || *got != want {
-			t.Fatalf("enriched refresh: got %v, error %v", got, err)
-		}
-		identity := WhoamiResult{Origin: origin, Name: want.Name, Email: want.Email, Scope: scope}
-		if got, err := parseWhoamiJSON(origin, data); err != nil || got == nil || *got != identity {
-			t.Fatalf("live identity: got %v, error %v", got, err)
-		}
+	data := encode(base)
+	want := core
+	want.Name, want.Email = "Renée 山田", "r@example.com"
+	if got, err := parseRecordJSON(data); err != nil || got == nil || *got != want {
+		t.Fatal("invalid enriched record")
 	}
-	for _, field := range []string{"name", "email", "scope"} {
+	if got, err := parseAccessJSON(data, &core); err != nil || got == nil || *got != want {
+		t.Fatal("invalid enriched refresh")
+	}
+	identity := WhoamiResult{Origin: origin, Name: want.Name, Email: want.Email}
+	if got, err := parseWhoamiJSON(origin, data); err != nil || got == nil || *got != identity {
+		t.Fatal("invalid live identity")
+	}
+	for _, field := range []string{"name", "email"} {
 		saved := base[field]
 		delete(base, field)
 		if _, err := parseWhoamiJSON(origin, encode(base)); err == nil {
@@ -1384,7 +1402,6 @@ func TestIdentityWireParsing(t *testing.T) {
 			t.Errorf("live identity accepted %s %q", field, value)
 		}
 	}
-	reject("scope", "admin")
 	for _, field := range []string{"name", "email"} {
 		for _, control := range []rune{'\x1b', '\b', '\r', '\n', 0, '\x7f', '\u0085'} {
 			reject(field, "a"+string(control)+"z")
@@ -1426,14 +1443,14 @@ func exerciseWindowsBlobBoundary(t *testing.T, roundTrip func(*Record) (*Record,
 	}
 	fit := Record{
 		SessionID: "s", RefreshToken: "r", AccessToken: "<&>", ExpiresAt: 42,
-		Name: "Renée <R>", Email: "r@example.com", Scope: "publish",
+		Name: "Renée <R>", Email: "r@example.com", HostingToken: testHostingToken,
 	}
 	fit.AccessToken += strings.Repeat("x", 2560-size(&fit))
 	check(fit, fit)
 	fallback := fit
 	fallback.AccessToken += "x"
 	core := fallback
-	core.Name, core.Email, core.Scope = "", "", ""
+	core.Name, core.Email = "", ""
 	check(fallback, core)
 	oversize := fallback
 	oversize.AccessToken += strings.Repeat("x", 2561-size(&core))

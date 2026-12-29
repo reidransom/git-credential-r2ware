@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -21,15 +22,16 @@ func (e *CredentialError) Error() string {
 	return e.Message
 }
 
-// Record is the Git credential session payload stored in the OS keyring.
+// Record is one account session. Both short-lived tokens share ExpiresAt.
+// Never serialize the whole record outside the keyring.
 type Record struct {
 	SessionID    string `json:"session_id"`
 	RefreshToken string `json:"refresh_token"`
 	AccessToken  string `json:"access_token"`
+	HostingToken string `json:"hosting_token"`
 	ExpiresAt    int64  `json:"expires_at"`
 	Name         string `json:"name,omitempty"`
 	Email        string `json:"email,omitempty"`
-	Scope        string `json:"scope,omitempty"`
 }
 
 // WhoamiResult identifies the account verified by the origin.
@@ -37,7 +39,6 @@ type WhoamiResult struct {
 	Origin string `json:"origin"`
 	Name   string `json:"name"`
 	Email  string `json:"email"`
-	Scope  string `json:"scope"`
 }
 
 // Store persists per-origin Git credential sessions in an OS keyring backend.
@@ -59,11 +60,11 @@ type recordWire struct {
 }
 
 type accessWire struct {
-	AccessToken string          `json:"access_token"`
-	ExpiresAt   json.RawMessage `json:"expires_at"`
-	Name        string          `json:"name"`
-	Email       string          `json:"email"`
-	Scope       string          `json:"scope"`
+	AccessToken  string          `json:"access_token"`
+	HostingToken string          `json:"hosting_token"`
+	ExpiresAt    json.RawMessage `json:"expires_at"`
+	Name         string          `json:"name"`
+	Email        string          `json:"email"`
 }
 
 type deviceWire struct {
@@ -76,42 +77,49 @@ func parseRecordJSON(data []byte) (*Record, error) {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, &CredentialError{Message: "invalid credential payload"}
 	}
-	if !isValidToken(raw.SessionID) || !isValidToken(raw.RefreshToken) {
-		return nil, &CredentialError{Message: "invalid credential payload"}
-	}
-	return raw.record(raw.SessionID, raw.RefreshToken)
+	// An old keyring entry can be read for compare-and-replace at sign-in,
+	// but never used as a credential or exchanged for new tokens.
+	return raw.record()
 }
 
 func parseAccessJSON(data []byte, existing *Record) (*Record, error) {
-	// Older servers omit metadata. Only explicitly supplied values replace it.
-	raw := accessWire{Name: existing.Name, Email: existing.Email, Scope: existing.Scope}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	raw := recordWire{
+		SessionID: existing.SessionID, RefreshToken: existing.RefreshToken,
+		accessWire: accessWire{Name: existing.Name, Email: existing.Email},
+	}
+	if err := json.Unmarshal(data, &raw); err != nil || raw.HostingToken == "" {
 		return nil, &CredentialError{Message: "invalid credential payload"}
 	}
-	return raw.record(existing.SessionID, existing.RefreshToken)
+	if raw.SessionID != existing.SessionID || raw.RefreshToken != existing.RefreshToken ||
+		(existing.Email != "" && raw.Email != existing.Email) {
+		return nil, errSessionChanged
+	}
+	return raw.record()
 }
 
-func (raw *accessWire) record(sessionID, refreshToken string) (*Record, error) {
-	if !isValidToken(raw.AccessToken) || len(raw.ExpiresAt) == 0 ||
-		!isValidDisplayField(raw.Name) || !isValidDisplayField(raw.Email) ||
-		(raw.Scope != "" && !isValidScope(raw.Scope)) {
+func (raw *recordWire) record() (*Record, error) {
+	if !isValidDisplayField(raw.Name) || !isValidDisplayField(raw.Email) {
 		return nil, &CredentialError{Message: "invalid credential payload"}
 	}
 	expiresAt, ok := parseEpochJSON(raw.ExpiresAt)
 	if !ok || expiresAt <= 0 {
 		return nil, &CredentialError{Message: "invalid credential expiry"}
 	}
-	return &Record{
-		SessionID: sessionID, RefreshToken: refreshToken,
-		AccessToken: raw.AccessToken, ExpiresAt: expiresAt,
-		Name: raw.Name, Email: raw.Email, Scope: raw.Scope,
-	}, nil
+	rec := &Record{
+		SessionID: raw.SessionID, RefreshToken: raw.RefreshToken,
+		AccessToken: raw.AccessToken, HostingToken: raw.HostingToken, ExpiresAt: expiresAt,
+		Name: raw.Name, Email: raw.Email,
+	}
+	if !isValidRecord(rec) && !isLegacyRecord(rec) {
+		return nil, &CredentialError{Message: "invalid credential payload"}
+	}
+	return rec, nil
 }
 
 func parseWhoamiJSON(origin string, data []byte) (*WhoamiResult, error) {
 	var result WhoamiResult
 	if err := json.Unmarshal(data, &result); err != nil ||
-		result.Name == "" || result.Email == "" || !isValidScope(result.Scope) ||
+		result.Name == "" || result.Email == "" ||
 		!isValidDisplayField(result.Name) || !isValidDisplayField(result.Email) {
 		return nil, &CredentialError{Message: "invalid Git account identity"}
 	}
@@ -121,10 +129,6 @@ func parseWhoamiJSON(origin string, data []byte) (*WhoamiResult, error) {
 
 func isValidDisplayField(v string) bool {
 	return strings.IndexFunc(v, unicode.IsControl) < 0
-}
-
-func isValidScope(v string) bool {
-	return v == "preview" || v == "publish"
 }
 
 func parseDeviceJSON(data []byte) (string, string, error) {
@@ -144,11 +148,24 @@ func parseDeviceJSON(data []byte) (string, string, error) {
 	return *raw.DeviceCode, *raw.UserCode, nil
 }
 
+var hostingTokenPattern = regexp.MustCompile(`^host_[A-Za-z0-9_-]{43}$`)
+
 func isValidRecord(rec *Record) bool {
+	return validSession(rec) && hostingTokenPattern.MatchString(rec.HostingToken)
+}
+
+func isLegacyRecord(rec *Record) bool {
+	return validSession(rec) && rec.HostingToken == ""
+}
+
+func validSession(rec *Record) bool {
 	return rec != nil &&
 		isValidToken(rec.SessionID) &&
 		isValidToken(rec.RefreshToken) &&
 		isValidToken(rec.AccessToken) &&
+		!strings.HasPrefix(rec.AccessToken, "host_") &&
+		!strings.HasPrefix(rec.RefreshToken, "host_") &&
+		rec.AccessToken != rec.RefreshToken &&
 		rec.ExpiresAt > 0
 }
 

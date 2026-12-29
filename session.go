@@ -10,6 +10,7 @@ import (
 
 var (
 	errSessionLock    = &CredentialError{Message: "unable to lock Git credential"}
+	errSignedOut      = &CredentialError{Message: "not signed in"}
 	errSessionChanged = &CredentialError{Message: "Git session changed; retry"}
 	errSessionInvalid = &CredentialError{Message: "session is no longer valid; retry to sign in"}
 	// Resolve the per-user namespace once. Tests use a temporary namespace.
@@ -44,8 +45,8 @@ func (h *Helper) lookupSnapshot(origin string) (rec *Record, err error) {
 	return rec, err
 }
 
-// expected == nil means insert only if absent. Optional identity fields are
-// cache data, not part of a credential's identity. A nil apply only checks.
+// expected == nil means insert only if absent. Compare the whole record so
+// neither a token rotation nor an account change can be overwritten.
 func (h *Helper) withSnapshot(origin string, expected *Record, apply func(current *Record) error) error {
 	return withOriginLock(origin, func() error {
 		current, err := h.Store.Lookup(origin)
@@ -53,11 +54,9 @@ func (h *Helper) withSnapshot(origin string, expected *Record, apply func(curren
 			return err
 		}
 		if current == nil && expected != nil {
-			return &CredentialError{Message: "not signed in"}
+			return errSignedOut
 		}
-		if current != nil && (expected == nil || current.SessionID != expected.SessionID ||
-			current.RefreshToken != expected.RefreshToken || current.AccessToken != expected.AccessToken ||
-			current.ExpiresAt != expected.ExpiresAt) {
+		if current != nil && (expected == nil || *current != *expected) {
 			return errSessionChanged
 		}
 		if apply == nil {
@@ -68,6 +67,9 @@ func (h *Helper) withSnapshot(origin string, expected *Record, apply func(curren
 }
 
 func (h *Helper) saveFreshRecord(origin string, expected, next *Record) error {
+	if !isValidRecord(next) {
+		return &CredentialError{Message: "invalid credential payload"}
+	}
 	return h.withSnapshot(origin, expected, func(*Record) error {
 		if next.ExpiresAt <= h.now().Unix() {
 			return &CredentialError{Message: "server returned an expired credential"}

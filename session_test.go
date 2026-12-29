@@ -43,7 +43,7 @@ func TestConcurrentGetProcesses(t *testing.T) {
 				case <-r.Context().Done():
 					return
 				}
-				fmt.Fprintf(w, `{"session_id":"session","refresh_token":"refresh","access_token":"candidate%d","expires_at":%d}`, n, expiry)
+				fmt.Fprintf(w, `{"session_id":"session","refresh_token":"refresh","access_token":"candidate%d","hosting_token":%q,"expires_at":%d}`, n, freshHostingToken, expiry)
 			}))
 			defer srv.Close()
 			releaseResponses := sync.OnceFunc(func() { close(release) })
@@ -52,7 +52,7 @@ func TestConcurrentGetProcesses(t *testing.T) {
 			dir := t.TempDir()
 			store := processStore(dir)
 			if flow == "refresh" {
-				err := store.Save(srv.URL, &Record{SessionID: "session", RefreshToken: "refresh", AccessToken: "old", ExpiresAt: 1})
+				err := store.Save(srv.URL, &Record{SessionID: "session", RefreshToken: "refresh", AccessToken: "old", HostingToken: testHostingToken, ExpiresAt: 1})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -115,7 +115,7 @@ func TestWhoamiConcurrentSessionChange(t *testing.T) {
 		{"successful refresh after replacement", []string{identity, refresh}, http.StatusOK, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			initial := Record{SessionID: "session", RefreshToken: "refresh", AccessToken: "old", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+			initial := Record{SessionID: "session", RefreshToken: "refresh", AccessToken: "old", HostingToken: testHostingToken, ExpiresAt: time.Now().Add(time.Hour).Unix()}
 			// Only the access token distinguishes the replacement from the in-flight snapshot.
 			replacement := initial
 			replacement.AccessToken = "replacement"
@@ -156,9 +156,9 @@ func TestWhoamiConcurrentSessionChange(t *testing.T) {
 				w.WriteHeader(status)
 				if status == http.StatusOK {
 					if request == refresh {
-						fmt.Fprintf(w, `{"access_token":"refreshed","expires_at":%d}`, replacement.ExpiresAt)
+						fmt.Fprintf(w, `{"access_token":"refreshed","hosting_token":%q,"expires_at":%d}`, freshHostingToken, replacement.ExpiresAt)
 					} else {
-						fmt.Fprint(w, `{"name":"New","email":"new@example.com","scope":"publish"}`)
+						fmt.Fprint(w, `{"name":"New","email":"new@example.com"}`)
 					}
 				}
 			}))
@@ -264,7 +264,7 @@ func TestProcessLockLifetime(t *testing.T) {
 
 func TestSnapshotProtectsCredentialFields(t *testing.T) {
 	const origin = "https://git.example"
-	expected := Record{SessionID: "session", RefreshToken: "refresh", AccessToken: "access", ExpiresAt: 1}
+	expected := Record{SessionID: "session", RefreshToken: "refresh", AccessToken: "access", HostingToken: testHostingToken, ExpiresAt: 1}
 	for _, tc := range []struct {
 		name   string
 		change func(*Record)
@@ -272,6 +272,8 @@ func TestSnapshotProtectsCredentialFields(t *testing.T) {
 		{"session", func(r *Record) { r.SessionID = "other-session" }},
 		{"refresh", func(r *Record) { r.RefreshToken = "other-refresh" }},
 		{"access", func(r *Record) { r.AccessToken = "other-access" }},
+		{"hosting", func(r *Record) { r.HostingToken = freshHostingToken }},
+		{"account", func(r *Record) { r.Email = "other@example.com" }},
 		{"expiry", func(r *Record) { r.ExpiresAt++ }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -355,7 +357,7 @@ func TestPublishSignOutDuringPoll(t *testing.T) {
 	defer resume()
 	dir := t.TempDir()
 	store := processStore(dir)
-	if err := store.Save(srv.URL, &Record{SessionID: "session", RefreshToken: "refresh", AccessToken: "access", ExpiresAt: time.Now().Add(time.Hour).Unix(), Scope: "preview"}); err != nil {
+	if err := store.Save(srv.URL, &Record{SessionID: "session", RefreshToken: "refresh", AccessToken: "access", ExpiresAt: time.Now().Add(time.Hour).Unix(), HostingToken: testHostingToken}); err != nil {
 		t.Fatal(err)
 	}
 	var out, stderr bytes.Buffer
