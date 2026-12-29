@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
@@ -65,10 +64,13 @@ func (h *Helper) run(args []string) int {
 	}
 	var err error
 	switch args[0] {
-	case "approve-publish":
-		err = h.approvePublish(args[1:])
-	case "task-token", "confirm-task":
-		err = h.taskExchange(args[0], args[1:])
+	case "--help", "-h":
+		_, err = fmt.Fprintln(h.stdout(), `Usage: git-credential-r2ware <command>
+  sign-in --json <origin>    Start or reuse an account session
+  whoami [--json] [origin]   Verify the signed-in account
+  sign-out [origin]          Remove the local session
+  get | store | erase        Git credential protocol
+  hosting-token <origin>     Private pFly use only; stdout contains a secret`)
 	case "sign-in":
 		err = h.signIn(args[1:])
 	case "sign-out":
@@ -83,7 +85,12 @@ func (h *Helper) run(args []string) int {
 		}
 		err = h.handle(args[0])
 	default:
-		return 0
+		// Ignore unknown single-word Git protocol operations. An unsupported
+		// client command must not look like a successful empty response.
+		if len(args) == 1 {
+			return 0
+		}
+		err = &CredentialError{Message: "unknown command"}
 	}
 	if err != nil {
 		var credErr *CredentialError
@@ -398,8 +405,8 @@ func (h *Helper) deviceLogin(origin string) (*Record, error) {
 	}
 }
 
-func (h *Helper) fetchRefreshedRecord(ctx context.Context, origin string, existing *Record) (*Record, error) {
-	status, body, err := h.postJSONWithToken(ctx, origin+"/auth/git/refresh", "", map[string]string{
+func (h *Helper) refreshRecord(origin string, existing *Record) (*Record, error) {
+	status, body, err := h.postJSON(origin+"/auth/git/refresh", map[string]string{
 		"refresh_token": existing.RefreshToken,
 	})
 	if err != nil {
@@ -411,26 +418,26 @@ func (h *Helper) fetchRefreshedRecord(ctx context.Context, origin string, existi
 	if status != http.StatusOK {
 		return nil, &CredentialError{Message: "Git credential refresh failed"}
 	}
-	return parseAccessJSON(body, existing)
+	next, err := parseAccessJSON(body, existing)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.saveFreshRecord(origin, existing, next); err != nil {
+		return nil, err
+	}
+	return next, nil
 }
 
 func (h *Helper) postJSON(endpoint string, payload any) (int, []byte, error) {
-	return h.postJSONWithToken(context.Background(), endpoint, "", payload)
-}
-
-func (h *Helper) postJSONWithToken(ctx context.Context, endpoint, token string, payload any) (int, []byte, error) {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return 0, nil, &CredentialError{Message: "unable to encode Git credential request"}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(encoded))
 	if err != nil {
 		return 0, nil, &CredentialError{Message: "unable to build Git credential request"}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
 	return h.sendJSON(req)
 }
 

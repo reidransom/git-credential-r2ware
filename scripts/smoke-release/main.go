@@ -28,6 +28,7 @@ const (
 	repo           = "reidransom/" + tool
 	releases       = "/repos/" + repo + "/releases"
 	commandTimeout = 90 * time.Second
+	hostingSecret  = "host_0123456789012345678901234567890123456789_-a"
 )
 
 type fixture struct {
@@ -76,9 +77,16 @@ func serveRelease(dist string) (*fixture, error) {
 	mux.HandleFunc("POST /auth/git/token", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, map[string]any{
 			"session_id": "sess_test", "refresh_token": "gitr_test",
-			"hosting_token": "host_" + strings.Repeat("x", 43),
+			"hosting_token": hostingSecret, "name": "Test", "email": "test@example.org",
 			"access_token": fmt.Sprintf("gitat_test%d", f.sessions.Add(1)), "expires_at": time.Now().Add(10 * time.Minute).Unix(),
 		})
+	})
+	mux.HandleFunc("GET /auth/git/whoami", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != fmt.Sprintf("Bearer gitat_test%d", f.sessions.Load()) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		reply(w, map[string]string{"name": "Test", "email": "test@example.org"})
 	})
 	return f, nil
 }
@@ -267,6 +275,9 @@ func (s *sandbox) smoke(dist string) (err error) {
 		if err != nil {
 			return "", err
 		}
+		if strings.Contains(result, hostingSecret) || strings.Contains(result, "gitr_test") {
+			return "", errors.New("Git received a non-Git credential")
+		}
 		password := fmt.Sprintf("password=gitat_test%d", n)
 		for line := range strings.SplitSeq(result, "\n") {
 			if strings.TrimSuffix(line, "\r") == password && f.sessions.Load() == n {
@@ -282,6 +293,25 @@ func (s *sandbox) smoke(dist string) (err error) {
 	cached, err := fill(1) // A separate helper process must read the native store.
 	if err != nil {
 		return err
+	}
+	receipt, err := s.output("", exe, "sign-in", "--json", f.URL)
+	if err != nil || strings.TrimSpace(receipt) != `{"signed_in":true}` {
+		return errors.New("unexpected sign-in receipt")
+	}
+	account, err := s.output("", exe, "whoami", "--json", f.URL)
+	var identity map[string]string
+	if err != nil || json.Unmarshal([]byte(account), &identity) != nil || len(identity) != 3 ||
+		identity["origin"] != f.URL || identity["name"] != "Test" || identity["email"] != "test@example.org" {
+		return errors.New("unexpected account identity")
+	}
+	private, err := s.output("", exe, "hosting-token", f.URL)
+	var credential map[string]any
+	if err != nil || json.Unmarshal([]byte(private), &credential) != nil || len(credential) != 5 ||
+		credential["origin"] != f.URL || credential["token"] != hostingSecret || credential["name"] != identity["name"] || credential["email"] != identity["email"] {
+		return errors.New("unexpected hosting credential")
+	}
+	if expiry, ok := credential["expires_at"].(float64); !ok || int64(expiry) <= time.Now().Unix() {
+		return errors.New("invalid hosting expiry")
 	}
 	if err := s.invoke(cached, os.Stdout, "git", "credential", "reject"); err != nil {
 		return err

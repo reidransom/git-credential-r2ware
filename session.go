@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/sha256"
 	"fmt"
 	"os"
@@ -76,17 +75,6 @@ func (h *Helper) saveFreshRecord(origin string, expected, next *Record) error {
 		}
 		return h.Store.Save(origin, next)
 	})
-}
-
-func (h *Helper) refreshRecord(origin string, existing *Record) (*Record, error) {
-	next, err := h.fetchRefreshedRecord(context.Background(), origin, existing)
-	if err != nil {
-		return nil, err
-	}
-	if err := h.saveFreshRecord(origin, existing, next); err != nil {
-		return nil, err
-	}
-	return next, nil
 }
 
 func (h *Helper) invalidateSession(origin string, expected *Record) error {

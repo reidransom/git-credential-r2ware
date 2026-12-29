@@ -1173,6 +1173,35 @@ func TestOriginHostUsernameFilteringAndRejections(t *testing.T) {
 	})
 }
 
+func TestRemovedHelperCommands(t *testing.T) {
+	store := newMemoryStore()
+	rec := whoamiTestRecord()
+	store.records[whoamiOrigin] = &rec
+	browser := &mockBrowser{}
+	var out, diag bytes.Buffer
+	h := Helper{
+		Store: store, Browser: browser, Getenv: envMap(nil), Stdout: &out, Stderr: &diag,
+		Now: func() time.Time { return time.Unix(100, 0) },
+		HTTPClient: &http.Client{Transport: whoamiTransport(func(http.ResponseWriter, *http.Request) {
+			t.Fatal("retired command contacted Dash")
+		})},
+	}
+	for _, command := range []string{"approve-publish", "task-token", "confirm-task"} {
+		diag.Reset()
+		input := strings.NewReader(`{"task":"remote-status","repository_path":"/git/example.git"}`)
+		h.Stdin = input
+		if h.run([]string{command, "--json", whoamiOrigin}) != 1 || out.Len() != 0 || diag.String() != "r2ware: unknown command\n" ||
+			input.Len() != int(input.Size()) || store.lookupCalls != 0 || store.saveCalls != 0 || store.deleteCalls != 0 || len(browser.opened) != 0 {
+			t.Fatalf("%s did not fail before processing its request", command)
+		}
+	}
+	diag.Reset()
+	h.Stdin = strings.NewReader("protocol=https\nhost=r2ware.dev\n\n")
+	if h.run([]string{"get"}) != 0 || out.String() != "username=r2ware\npassword=gitat_PRIVATE\npassword_expiry_utc=200\n" || diag.Len() != 0 {
+		t.Fatal("Git lookup failed after removed commands")
+	}
+}
+
 func TestUnknownOperationSilentlyExitsZero(t *testing.T) {
 	store := newMemoryStore()
 	for _, args := range [][]string{nil, {"capability"}, {"get", "extra"}} {
