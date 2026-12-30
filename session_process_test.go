@@ -60,6 +60,22 @@ func (s processStore) Delete(origin string) error {
 	return err
 }
 
+// Signal only the first snapshot so the parent can release a blocked refresh
+// knowing both helpers saw the original record. Never send the record itself.
+type notifyingStore struct {
+	processStore
+	notified bool
+}
+
+func (s *notifyingStore) Lookup(origin string) (*Record, error) {
+	rec, err := s.processStore.Lookup(origin)
+	if !s.notified && err == nil && rec != nil {
+		s.notified = true
+		fmt.Fprintln(os.Stderr, "snapshot")
+	}
+	return rec, err
+}
+
 func setTestLockDirectory(root string) {
 	sessionLockDirectory = func() (string, error) { return filepath.Join(root, "locks"), nil }
 }
@@ -71,7 +87,7 @@ func TestMain(m *testing.M) {
 		root, args := os.Args[2], os.Args[3:]
 		setTestLockDirectory(root)
 		if args[0] == "hold-until-exit" {
-			err := withOriginLock(args[1], func() error {
+			err := withKeyringLock(args[1], func() error {
 				fmt.Fprintln(os.Stdout, "locked")
 				if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
 					return err
@@ -83,6 +99,10 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 		h := &Helper{Store: processStore(root), Getenv: envMap(map[string]string{"R2WARE_GIT_NO_BROWSER": "1"})}
+		if args[0] == "notify-lookup" {
+			h.Store = &notifyingStore{processStore: processStore(root)}
+			args = args[1:]
+		}
 		os.Exit(h.run(args))
 	}
 	root, err := os.MkdirTemp("", "git-credential-r2ware-test-")

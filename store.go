@@ -82,6 +82,11 @@ func parseRecordJSON(data []byte) (*Record, error) {
 	return raw.record()
 }
 
+func (rec *Record) sameSignIn(sessionID, refreshToken, email string) bool {
+	return rec.SessionID == sessionID && rec.RefreshToken == refreshToken &&
+		(rec.Email == "" || rec.Email == email)
+}
+
 func parseAccessJSON(data []byte, existing *Record) (*Record, error) {
 	raw := recordWire{
 		SessionID: existing.SessionID, RefreshToken: existing.RefreshToken,
@@ -90,8 +95,7 @@ func parseAccessJSON(data []byte, existing *Record) (*Record, error) {
 	if err := json.Unmarshal(data, &raw); err != nil || raw.HostingToken == "" {
 		return nil, &CredentialError{Message: "invalid credential payload"}
 	}
-	if raw.SessionID != existing.SessionID || raw.RefreshToken != existing.RefreshToken ||
-		(existing.Email != "" && raw.Email != existing.Email) {
+	if !existing.sameSignIn(raw.SessionID, raw.RefreshToken, raw.Email) {
 		return nil, errSessionChanged
 	}
 	return raw.record()

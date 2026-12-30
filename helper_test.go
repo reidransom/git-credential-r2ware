@@ -936,6 +936,65 @@ func TestWhoamiRefresh(t *testing.T) {
 	}
 }
 
+func TestWhoamiConcurrentRotation(t *testing.T) {
+	for _, change := range []string{"rotated", "already expired", "metadata only", "missing hosting token"} {
+		t.Run(change, func(t *testing.T) {
+			store := newMemoryStore()
+			original := whoamiTestRecord()
+			store.records[whoamiOrigin] = &original
+			rotation := original
+			rotation.AccessToken, rotation.HostingToken = "gitat_FRESH", freshHostingToken
+			switch change {
+			case "already expired":
+				rotation.ExpiresAt = 100
+			case "metadata only":
+				rotation = original
+				rotation.Name = "Updated"
+			case "missing hosting token":
+				rotation.HostingToken = ""
+			}
+			refreshes := 0
+			code, out, diag := runWhoami(t, Helper{Store: store}, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/auth/git/whoami":
+					if r.Header.Get("Authorization") == "Bearer "+original.AccessToken {
+						store.records[whoamiOrigin] = &rotation
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					// The other verifier cached this same identity between
+					// the fresh request and its response.
+					current := store.records[whoamiOrigin]
+					if current.ExpiresAt <= 100 || !isValidRecord(current) || r.Header.Get("Authorization") != "Bearer "+current.AccessToken {
+						t.Fatal("used an invalid or expired rotation")
+					}
+					current.Name, current.Email = "Sam", "sam@example.com"
+					fmt.Fprint(w, `{"name":"Sam","email":"sam@example.com"}`)
+				case "/auth/git/refresh":
+					refreshes++
+					fmt.Fprintf(w, `{"access_token":"gitat_NEXT","hosting_token":%q,"expires_at":300}`, freshHostingToken)
+				default:
+					t.Fatal("unexpected request")
+				}
+			})
+			if change == "missing hosting token" {
+				if code != 1 || out != "" || diag != "r2ware: Git session changed; retry\n" || refreshes != 0 || store.deleteCalls != 0 {
+					t.Fatal("incomplete rotation was accepted or modified")
+				}
+				return
+			}
+			wantRefreshes := 1
+			if change == "rotated" {
+				wantRefreshes = 0
+			}
+			if code != 0 || diag != "" || out != "Origin: "+whoamiOrigin+"\nName: Sam\nEmail: sam@example.com\n" ||
+				refreshes != wantRefreshes || store.saveCalls != wantRefreshes {
+				t.Fatal("failed to verify the current pair with the expected number of rotations")
+			}
+		})
+	}
+}
+
 func TestWhoamiRejectsUnverifiedIdentity(t *testing.T) {
 	for _, args := range [][]string{nil, {"--json"}} {
 		for _, tc := range []struct {

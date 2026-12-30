@@ -57,6 +57,37 @@ func TestHostingTokenRefreshAndReuse(t *testing.T) {
 	}
 }
 
+func TestHostingRefreshFailureReleasesLockForGit(t *testing.T) {
+	store := newMemoryStore()
+	rec := whoamiTestRecord()
+	store.records[whoamiOrigin] = &rec
+	var out, diag bytes.Buffer
+	h := Helper{Store: store, Now: func() time.Time { return time.Unix(200, 0) }, Stdout: &out, Stderr: &diag, Getenv: envMap(nil)}
+	attempts := 0
+	h.HTTPClient = &http.Client{Transport: whoamiTransport(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/auth/git/refresh" {
+			t.Fatal("unexpected request after refresh failure")
+		}
+		attempts++
+		if attempts == 1 {
+			http.Error(w, "PRIVATE_BODY", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintf(w, `{"access_token":"gitat_FRESH","hosting_token":%q,"expires_at":500}`, freshHostingToken)
+	})}
+	if h.run([]string{"hosting-token", whoamiOrigin}) != 1 || out.Len() != 0 || diag.String() != "r2ware: Git credential refresh failed\n" ||
+		attempts != 1 || store.saveCalls != 0 || store.deleteCalls != 0 {
+		t.Fatal("failed exchange leaked credentials or changed the session")
+	}
+	// Retry in the same process: a leaked lock can't be hidden by process exit.
+	diag.Reset()
+	h.Stdin = strings.NewReader("protocol=https\nhost=r2ware.dev\n\n")
+	if h.run([]string{"get"}) != 0 || diag.Len() != 0 || attempts != 2 ||
+		out.String() != "username=r2ware\npassword=gitat_FRESH\npassword_expiry_utc=500\n" {
+		t.Fatal("Git could not refresh after a failed hosting exchange")
+	}
+}
+
 func TestHostingTokenRequiresExactSignedInOrigin(t *testing.T) {
 	store := newMemoryStore()
 	rec := whoamiTestRecord()

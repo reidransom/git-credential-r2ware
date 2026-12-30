@@ -218,9 +218,6 @@ func (h *Helper) verifiedIdentity(origin string) (*Record, error) {
 			if refresh {
 				return nil, h.invalidateSession(origin, rec)
 			}
-			if err := h.withSnapshot(origin, rec, nil); err != nil {
-				return nil, err
-			}
 			refresh = true
 		case http.StatusOK:
 			live, err := parseWhoamiJSON(origin, body)
@@ -235,17 +232,24 @@ func (h *Helper) verifiedIdentity(origin string) (*Record, error) {
 					return nil, &CredentialError{Message: "invalid Git account identity"}
 				}
 			}
-			err = h.withSnapshot(origin, rec, func(current *Record) error {
-				if current.Name == live.Name && current.Email == live.Email {
+			err = h.withRecord(origin, func(current *Record) error {
+				if current == nil {
+					return errSignedOut
+				}
+				unchanged := *current == *rec
+				rec.Name, rec.Email = live.Name, live.Email
+				if *current == *rec {
+					// Another verifier may already have cached this identity.
 					return nil
 				}
-				current.Name, current.Email = live.Name, live.Email
-				return h.Store.Save(origin, current)
+				if !unchanged {
+					return errSessionChanged
+				}
+				return h.Store.Save(origin, rec)
 			})
 			if err != nil {
 				return nil, err
 			}
-			rec.Name, rec.Email = live.Name, live.Email
 			return rec, nil
 		default:
 			return nil, &CredentialError{Message: "unable to verify Git account"}
@@ -312,7 +316,7 @@ func (h *Helper) loginRecord(origin string) (*Record, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Approval and refresh can take arbitrarily long. Only their commits lock.
+	// Independent device approvals race only when committing their results.
 	if rec == nil || isLegacyRecord(rec) {
 		next, err := h.deviceLogin(origin)
 		if err != nil {
@@ -331,7 +335,7 @@ func (h *Helper) loginRecord(origin string) (*Record, error) {
 }
 
 func (h *Helper) handleErase(origin string, fields credentialFields) error {
-	return withOriginLock(origin, func() error {
+	return withKeyringLock(origin, func() error {
 		if !fields.hasPassword {
 			return h.Store.Delete(origin)
 		}
@@ -405,7 +409,31 @@ func (h *Helper) deviceLogin(origin string) (*Record, error) {
 	}
 }
 
-func (h *Helper) refreshRecord(origin string, existing *Record) (*Record, error) {
+func (h *Helper) refreshRecord(origin string, previous *Record) (*Record, error) {
+	// Dash invalidates the previous pair on rotation. Serialize the exchange
+	// through its commit, but leave the keyring available during the request.
+	release, err := lockOrigin(origin, "refresh-")
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	existing, err := h.lookupSnapshot(origin)
+	if err != nil {
+		return nil, err
+	}
+	if existing == nil {
+		return nil, errSignedOut
+	}
+	if !isValidRecord(existing) || !previous.sameSignIn(existing.SessionID, existing.RefreshToken, existing.Email) {
+		return nil, errSessionChanged
+	}
+	// An overlapping 401 can arrive after another helper has already saved
+	// a fresh pair. An unexpired but rejected access token isn't a rotation.
+	if existing.AccessToken != previous.AccessToken && existing.ExpiresAt > h.now().Unix() {
+		return existing, nil
+	}
+
 	status, body, err := h.postJSON(origin+"/auth/git/refresh", map[string]string{
 		"refresh_token": existing.RefreshToken,
 	})
